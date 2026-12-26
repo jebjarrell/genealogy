@@ -33,6 +33,8 @@ export interface ChecklistStructure {
   patriotId: string;
   /** Ordered nearest→patriot, deduplicated across braided paths. */
   links: LineageLink[];
+  /** Link keys in order on each real route from applicant to patriot. */
+  routes: string[][];
   /** True when the patriot is reachable as an ancestor of the focal person. */
   reachable: boolean;
   /** True when path enumeration hit a cap (deep, densely intermarried tree). */
@@ -103,8 +105,10 @@ export interface ChecklistEvaluation {
   total: number;
   /** Items proven by document or sufficient record copy. */
   proven: number;
-  /** proven / total, 0..1 (1 when there are no items). */
-  completeness: number;
+  /** No percentage can be established when enumeration was cut short. */
+  completeness: number | null;
+  /** Saved evidence that cannot be applied to the current line or vault. */
+  excluded: Proof[];
   serviceUnproven: boolean;
 }
 
@@ -158,9 +162,34 @@ export function generateChecklistStructure(
     focalId,
     patriotId,
     links,
+    routes: paths.map(({ steps }) =>
+      steps.slice(1).map((step, i) => linkKey(steps[i]!.personId, step.personId)),
+    ),
     reachable: paths.length > 0,
     truncated,
   };
+}
+
+/** Distinct valid runs of links starting at the selected item. */
+export function recordCopySpans(
+  structure: ChecklistStructure,
+  start: string,
+  count: number,
+): string[][] {
+  if (!structure.reachable || !Number.isSafeInteger(count) || count < 1) return [];
+  if (start === SERVICE_KEY) return count === 1 ? [[SERVICE_KEY]] : [];
+  const spans = new Map<string, string[]>();
+  for (const route of structure.routes) {
+    const index = route.indexOf(start);
+    if (index < 0 || index + count > route.length) continue;
+    const span = route.slice(index, index + count);
+    spans.set(JSON.stringify(span), span);
+  }
+  return [...spans.values()];
+}
+
+export function validApprovalYear(year: number): boolean {
+  return Number.isInteger(year) && year >= 1000 && year <= new Date().getFullYear();
 }
 
 function refFrom(rules: SocietyRules, rc: RecordCopyProof): RecordCopyRef {
@@ -239,8 +268,27 @@ function evaluateKey(
 export function evaluateChecklist(
   rules: SocietyRules,
   structure: ChecklistStructure,
-  proofs: Proof[],
+  recorded: Proof[],
+  availableDocuments: ReadonlySet<string> = new Set(),
 ): ChecklistEvaluation {
+  const keys = new Set([SERVICE_KEY, ...structure.links.map((l) => l.key)]);
+  const proofs = recorded.filter((proof) => {
+    if (!structure.reachable) return false;
+    if (proof.kind === 'document')
+      return keys.has(proof.linkKey) && availableDocuments.has(proof.docId);
+    if (
+      !validApprovalYear(proof.approvedYear) ||
+      !proof.nationalNumber?.trim() ||
+      !proof.patriotName?.trim() ||
+      !rules.recordCopySocieties.includes(proof.society)
+    )
+      return false;
+    const span = proof.coveredKeys.filter((key) => key !== SERVICE_KEY);
+    if (!span.length) return proof.coveredKeys.length === 1;
+    return recordCopySpans(structure, span[0]!, span.length).some((candidate) =>
+      candidate.every((key, i) => key === span[i]),
+    );
+  });
   const links: LinkEvaluation[] = structure.links.map((link) => {
     const r = evaluateKey(rules, link.key, proofs);
     const out: LinkEvaluation = { link, status: r.status };
@@ -268,7 +316,8 @@ export function evaluateChecklist(
     unprovenLinks,
     total,
     proven,
-    completeness: total === 0 ? 1 : proven / total,
+    completeness: structure.truncated ? null : proven / total,
+    excluded: recorded.filter((p) => !proofs.includes(p)),
     serviceUnproven: service.status === 'unproven',
   };
 }

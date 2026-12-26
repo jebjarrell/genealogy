@@ -87,6 +87,8 @@ export {
   linkKey,
   serviceCitation,
   generateChecklistStructure,
+  recordCopySpans,
+  validApprovalYear,
   evaluateChecklist,
 } from './sar/checklist.js';
 export type {

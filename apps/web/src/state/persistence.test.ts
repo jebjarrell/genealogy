@@ -1,3 +1,4 @@
+import { sha256Hex } from '../fs/hash.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { Debounced, SaveScheduler, type SaveSnapshot } from './persistence.js';
 import { MemSessionStore } from '../fs/memSessionStore.js';
@@ -7,6 +8,10 @@ import { MemDir } from '../fs/memfs.js';
 import type { SessionProjectRecord, SessionStore } from '../fs/sessionStore.js';
 
 const GED = new TextEncoder().encode('0 HEAD\n0 @I1@ INDI\n0 TRLR\n');
+
+const hash = await sha256Hex(GED);
+const other = new TextEncoder().encode('0 HEAD\n0 @I2@ INDI\n0 TRLR\n');
+const otherHash = await sha256Hex(other);
 
 describe('Debounced', () => {
   beforeEach(() => vi.useFakeTimers());
@@ -164,7 +169,7 @@ describe('SaveScheduler', () => {
     session = new MemSessionStore();
     workspace = new Workspace(new MemDir());
     snapshot = {
-      record: makeRecord({ name: 'tree', sourceHash: 'h1' }),
+      record: makeRecord({ name: 'tree', sourceHash: hash }),
       sourceBytes: GED,
     };
     schedulers = [];
@@ -205,8 +210,8 @@ describe('SaveScheduler', () => {
     scheduler.schedule();
     await vi.advanceTimersByTimeAsync(300);
 
-    expect((await session.getProject('tree'))!.sourceHash).toBe('h1');
-    expect(await session.hasSource('h1')).toBe(true);
+    expect((await session.getProject('tree'))!.sourceHash).toBe(hash);
+    expect(await session.hasSource(hash)).toBe(true);
     expect(await session.getLastProject()).toBe('tree');
     expect(states).toContain('saving');
     expect(states).toContain('saved');
@@ -228,8 +233,9 @@ describe('SaveScheduler', () => {
     await vi.advanceTimersByTimeAsync(300);
     expect(await workspace.listProjects()).toEqual([]); // folder write not due yet
     await vi.advanceTimersByTimeAsync(700);
+    // WebCrypto finishes its file verification on the real event loop.
+    await vi.waitFor(() => expect(folders).toContain('connected'));
     expect(await workspace.listProjects()).toEqual(['tree']);
-    expect(folders).toContain('connected');
   });
 
   it('flush() writes both targets immediately', async () => {
@@ -394,7 +400,7 @@ describe('SaveScheduler', () => {
 
     scheduler.schedule();
     await vi.advanceTimersByTimeAsync(300);
-    expect(await current.hasSource('h1')).toBe(true);
+    expect(await current.hasSource(hash)).toBe(true);
 
     const next = new MemSessionStore();
     current = next;
@@ -586,7 +592,7 @@ describe('SaveScheduler', () => {
       'tree',
       new TextEncoder().encode('0 HEAD\n0 TRLR\n'),
       'foreign.ged',
-      'foreign-hash',
+      await sha256Hex(new TextEncoder().encode('0 HEAD\n0 TRLR\n')),
     );
     const projects = await workspace.root.getDir('projects', false);
     const dir = await projects!.getDir('tree', false);
@@ -600,7 +606,7 @@ describe('SaveScheduler', () => {
     expect(folders).toContain('name-conflict');
     expect(folders).not.toContain('connected');
     expect((await workspace.openProject('tree'))!.project.sourceHash).toBe(
-      'foreign-hash',
+      await sha256Hex(new TextEncoder().encode('0 HEAD\n0 TRLR\n')),
     );
   });
 
@@ -660,8 +666,8 @@ describe('SaveScheduler', () => {
 
     // The user opens another project, exactly as openProjectByName does.
     snapshot = {
-      record: makeRecord({ name: 'second', sourceHash: 'h2' }),
-      sourceBytes: GED,
+      record: makeRecord({ name: 'second', sourceHash: otherHash }),
+      sourceBytes: other,
     };
     scheduler.noteOpened('second', null);
     scheduler.schedule();
@@ -692,8 +698,8 @@ describe('SaveScheduler', () => {
 
     // Away to another project...
     snapshot = {
-      record: makeRecord({ name: 'second', sourceHash: 'h2' }),
-      sourceBytes: GED,
+      record: makeRecord({ name: 'second', sourceHash: otherHash }),
+      sourceBytes: other,
     };
     scheduler.noteOpened('second', null);
     scheduler.schedule();
@@ -808,7 +814,12 @@ describe('SaveScheduler', () => {
 
     expect(reported[reported.length - 1]).toBe('saved');
     expect(conflicts).toEqual(['tree']); // no second, spurious conflict
-    // Our write landed on top of their record - which is what we loaded.
+    // Opening alone does not write. A real change must now land.
+    expect(await session.getProject('tree')).toEqual(reloaded);
+    snapshot.record = { ...reloaded, focalPersonId: 'I1' };
+    scheduler.schedule();
+    await scheduler.flush();
+    expect((await session.getProject('tree'))!.focalPersonId).toBe('I1');
     expect((await session.getProject('tree'))!.updatedAt).not.toBe(
       '2099-01-01T00:00:00.000Z',
     );
@@ -850,18 +861,18 @@ describe('SaveScheduler', () => {
 
     // ...then imports a different file that is assigned the freed name.
     snapshot = {
-      record: makeRecord({ name: 'tree', sourceHash: 'h2' }),
-      sourceBytes: GED,
+      record: makeRecord({ name: 'tree', sourceHash: otherHash }),
+      sourceBytes: other,
     };
     scheduler.noteOpened('tree', null);
     scheduler.schedule();
     await scheduler.flush();
 
     expect(reported[reported.length - 1]).toBe('saved');
-    expect((await session.getProject('tree'))!.sourceHash).toBe('h2');
+    expect((await session.getProject('tree'))!.sourceHash).toBe(otherHash);
     expect(await session.getLastProject()).toBe('tree');
     // The folder mirror, which the latch also stops, resumed too.
     expect(folders[folders.length - 1]).toBe('connected');
-    expect((await workspace.openProject('tree'))!.project.sourceHash).toBe('h2');
+    expect((await workspace.openProject('tree'))!.project.sourceHash).toBe(otherHash);
   });
 });

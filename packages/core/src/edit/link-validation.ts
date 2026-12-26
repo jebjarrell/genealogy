@@ -1,6 +1,7 @@
 import type { GenealogyModel } from '../types/model.js';
 import type { Graph } from '../types/graph.js';
 import { getDescendants } from '../graph/traversal.js';
+import { buildGraph } from '../graph/build.js';
 import { eventYear } from '../model/person-events.js';
 
 // Linking an EXISTING person makes impossible relationships reachable in a way
@@ -25,6 +26,34 @@ export type LinkSeverity = 'block' | 'warn';
 export interface LinkIssue {
   severity: LinkSeverity;
   message: string;
+}
+
+/** A family edit can create edges beyond the two people named in the form.
+ * Validate every new parent edge in the resulting graph. Ignore existing
+ * defects elsewhere so they can still be repaired one at a time. */
+export function invalidFamilyChange(
+  before: GenealogyModel,
+  after: GenealogyModel,
+): boolean {
+  let graph: Graph | undefined;
+  for (const [id, family] of after.families) {
+    const prior = before.families.get(id);
+    if (family === prior) continue;
+    if (
+      family.spouseIds.length > 2 &&
+      family.spouseIds.length > (prior?.spouseIds.length ?? 0)
+    )
+      return true;
+    for (const child of family.childIds) {
+      for (const parent of family.spouseIds) {
+        if (prior?.childIds.includes(child) && prior.spouseIds.includes(parent))
+          continue;
+        graph ??= buildGraph(after);
+        if (parent === child || isDescendantOf(graph, child, parent)) return true;
+      }
+    }
+  }
+  return false;
 }
 
 function nameOf(model: GenealogyModel, id: string): string {

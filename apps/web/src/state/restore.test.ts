@@ -134,13 +134,13 @@ describe('backfillFolder', () => {
       'tree',
       bytes(OTHER_GED),
       'other.ged',
-      'existing-hash',
+      await sha256Hex(bytes(OTHER_GED)),
     );
     useStore.setState({ workspace, folderStatus: 'connected' });
     await useStore.getState().backfillFolder();
 
     const opened = await workspace.openProject('tree');
-    expect(opened!.project.sourceHash).toBe('existing-hash');
+    expect(opened!.project.sourceHash).toBe(await sha256Hex(bytes(OTHER_GED)));
     expect(new TextDecoder().decode(opened!.gedcomBytes)).toBe(OTHER_GED);
   });
 
@@ -158,7 +158,7 @@ describe('backfillFolder', () => {
       'tree',
       bytes(OTHER_GED),
       'other.ged',
-      'existing-hash',
+      await sha256Hex(bytes(OTHER_GED)),
     );
     useStore.setState({ workspace, folderStatus: 'connected' });
     await useStore.getState().backfillFolder();
@@ -169,7 +169,7 @@ describe('backfillFolder', () => {
 
     const opened = await workspace.openProject('tree');
     expect(new TextDecoder().decode(opened!.gedcomBytes)).toBe(OTHER_GED);
-    expect(opened!.project.sourceHash).toBe('existing-hash');
+    expect(opened!.project.sourceHash).toBe(await sha256Hex(bytes(OTHER_GED)));
     expect(opened!.project.ops).toHaveLength(0);
     // Refused, and said so - distinct from a genuine write failure, since
     // reconnecting would not fix a name collision.
@@ -258,7 +258,7 @@ describe('openProjectByName', () => {
       'ondisk',
       bytes(pedigreeGed),
       'ondisk.ged',
-      'disk-hash',
+      await sha256Hex(bytes(pedigreeGed)),
     );
 
     useStore.setState({ workspace, folderStatus: 'connected' });
@@ -421,7 +421,7 @@ describe('renameCurrentProject', () => {
       'tree',
       bytes(OTHER_GED),
       'other.ged',
-      'foreign-hash',
+      await sha256Hex(bytes(OTHER_GED)),
     );
     useStore.setState({ workspace, folderStatus: 'connected' });
 
@@ -440,7 +440,7 @@ describe('renameCurrentProject', () => {
     expect(await session.getProject('family')).not.toBeNull();
     const theirs = await workspace.openProject('tree');
     expect(new TextDecoder().decode(theirs!.gedcomBytes)).toBe(OTHER_GED);
-    expect(theirs!.project.sourceHash).toBe('foreign-hash');
+    expect(theirs!.project.sourceHash).toBe(await sha256Hex(bytes(OTHER_GED)));
     expect(theirs!.project.ops).toHaveLength(0);
 
     // And the mirror recovers: ours is now written under the new name, beside
@@ -661,9 +661,14 @@ describe('noteOpened wiring', () => {
     await useStore.getState().flushSaves();
     expect(useStore.getState().saveState.blockedReason).toBe('conflict');
 
-    // The user deletes it and imports a different tree, which is assigned the
-    // name that just came free.
+    // Conflicting copies must survive a Delete from the stale tab. Simulate
+    // the owner resolving both copies elsewhere before reusing the name.
     await useStore.getState().deleteProjectByName('reclaimed');
+    expect((await session.getProject('reclaimed'))!.focalPersonId).toBe('OTHER-TAB');
+    expect(await workspace.hasProject('reclaimed')).toBe(true);
+    await session.deleteProject('reclaimed');
+    await workspace.deleteProject('reclaimed');
+    useStore.setState({ projectName: null, sourceHash: null });
     await useStore.getState().importGedcom(bytes(OTHER_GED), 'reclaimed.ged');
     await useStore.getState().flushSaves();
 

@@ -38,7 +38,8 @@ export function MergeConfirm() {
   if (!keep || !merge) return null;
 
   // Preview the surviving record without committing.
-  const preview = mergePersons(model, keepId, mergeId).persons.get(keepId)!;
+  const merged = mergePersons(model, keepId, mergeId);
+  const preview = merged.persons.get(keepId)!;
 
   return (
     <div className="fixed inset-0 z-30 flex items-center justify-center bg-black/30 p-4">
@@ -67,7 +68,9 @@ export function MergeConfirm() {
                   }`}
                 >
                   <div className="font-semibold text-gray-900">{primaryName(p)}</div>
-                  <div className="text-xs text-gray-500">{lifeSpan(p, model) || '—'}</div>
+                  <div className="text-xs text-gray-500">
+                    {lifeSpan(p, model) || '—'}
+                  </div>
                   <div className="mt-1 text-[11px] uppercase tracking-wide text-gray-400">
                     {isKeep ? 'Keep (survivor)' : 'Merge in'}
                   </div>
@@ -80,10 +83,16 @@ export function MergeConfirm() {
             <div className="text-xs font-semibold uppercase tracking-wide text-gray-400">
               Result
             </div>
-            <div className="mt-1 font-semibold text-gray-900">{primaryName(preview)}</div>
+            <div className="mt-1 font-semibold text-gray-900">
+              {primaryName(preview)}
+            </div>
             {preview.names.length > 1 && (
               <div className="text-xs text-gray-500">
-                also known as {preview.names.slice(1).map((n) => n.full || n.raw).join('; ')}
+                also known as{' '}
+                {preview.names
+                  .slice(1)
+                  .map((n) => n.full || n.raw)
+                  .join('; ')}
               </div>
             )}
             <ul className="mt-1 text-xs text-gray-600">
@@ -95,6 +104,11 @@ export function MergeConfirm() {
           </div>
         </div>
 
+        {merged === model && (
+          <p role="alert" className="p-3 text-red-700">
+            This merge would create an ancestry cycle.
+          </p>
+        )}
         <div className="flex justify-end gap-2 border-t border-gray-200 p-3">
           <button
             className="rounded px-3 py-1 text-sm text-gray-600 hover:bg-gray-100"
@@ -104,6 +118,7 @@ export function MergeConfirm() {
           </button>
           <button
             className="rounded bg-blue-600 px-3 py-1 text-sm font-semibold text-white hover:bg-blue-700"
+            disabled={merged === model}
             onClick={() => mergePeople(keepId, mergeId)}
           >
             Merge

@@ -35,6 +35,7 @@ function describeOp(op: EditOp, nameOf: (id: string) => string): string {
 }
 
 export function ReviewPanel() {
+  const [exportError, setExportError] = useState('');
   const model = useStore((s) => s.model);
   const baseModel = useStore((s) => s.baseModel);
   const ops = useStore((s) => s.ops);
@@ -77,13 +78,20 @@ export function ReviewPanel() {
           <div className="flex shrink-0 gap-2">
             <button
               className="rounded bg-blue-600 px-3 py-1 text-sm font-semibold text-white hover:bg-blue-700"
-              onClick={() =>
-                triggerDownload(
-                  `${baseName(fileName)}-edited.ged`,
-                  writeGedcom(model),
-                  'text/plain;charset=utf-8',
-                )
-              }
+              onClick={() => {
+                setExportError('');
+                try {
+                  triggerDownload(
+                    `${baseName(fileName)}-edited.ged`,
+                    writeGedcom(model),
+                    'text/plain;charset=utf-8',
+                  );
+                } catch (error) {
+                  setExportError(
+                    error instanceof Error ? error.message : 'GEDCOM export failed.',
+                  );
+                }
+              }}
             >
               Export GEDCOM
             </button>
@@ -102,9 +110,15 @@ export function ReviewPanel() {
           </div>
         </div>
 
+        {exportError && (
+          <p role="alert" className="text-red-700">
+            {exportError}
+          </p>
+        )}
         <p className="rounded bg-amber-50 p-2 text-[11px] text-amber-800">
-          GEDCOM export is <strong>derived</strong> (modeled fields only) and now includes
-          your manual additions and edits. The JSON export is lossless for this app.
+          GEDCOM and JSON export the edited tree and its source records. For a full
+          backup, keep the original GEDCOM, project history, checklists and document
+          vault. Media files are separate.
         </p>
 
         {/* ---- Edit history ---- */}
@@ -123,8 +137,8 @@ export function ReviewPanel() {
           </div>
           {ops.length === 0 ? (
             <p className="rounded border border-dashed border-gray-300 p-4 text-sm text-gray-500">
-              No edits yet. Merge duplicates, or add/edit people from the graph and detail
-              panel — everything appears here and can be undone.
+              No edits yet. Merge duplicates, or add/edit people from the graph and
+              detail panel — everything appears here and can be undone.
             </p>
           ) : (
             <ul className="space-y-2">
@@ -146,7 +160,8 @@ export function ReviewPanel() {
                             >
                               {nameOf(op.keepId)}
                             </button>{' '}
-                            <span className="text-gray-400">←</span> {nameOf(op.mergeId)}
+                            <span className="text-gray-400">←</span>{' '}
+                            {nameOf(op.mergeId)}
                           </>
                         ) : (
                           describeOp(op, nameOf)
@@ -187,7 +202,10 @@ export function ReviewPanel() {
                   <option value="">Select an ancestor…</option>
                   {ancestorChoices.map((id) => (
                     <option key={id} value={id}>
-                      {nameOf(id)} {collapsePoints.some((c) => c.ancestorId === id) ? '(collapse point)' : ''}
+                      {nameOf(id)}{' '}
+                      {collapsePoints.some((c) => c.ancestorId === id)
+                        ? '(collapse point)'
+                        : ''}
                     </option>
                   ))}
                 </select>
@@ -197,8 +215,8 @@ export function ReviewPanel() {
               ) : (
                 <p className="text-xs text-gray-500">
                   Pick an ancestor to see where the sourcing gaps are along that line.
-                  Collapse-point ancestors are listed; the report consumes the enumerated
-                  paths, so braided lines are not double-counted.
+                  Collapse-point ancestors are listed; the report consumes the
+                  enumerated paths, so braided lines are not double-counted.
                 </p>
               )}
             </>

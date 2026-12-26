@@ -1,3 +1,5 @@
+import type { GedcomField, SourceCitation } from './sources.js';
+
 // Families are the GEDCOM FAM intermediary. Kept because family-level facts
 // (marriage date/place) live here and because GEDCOM models parent–child
 // relationships THROUGH families. The graph derives direct person-to-person
@@ -10,6 +12,8 @@ export interface Family {
   spouseIds: string[];
   childIds: string[];
   marriageEventIds: string[];
+  sources?: SourceCitation[];
+  media?: GedcomField[];
   /** True when created by the user (edit layer); never set by the parser. */
   userSupplied?: boolean;
 }

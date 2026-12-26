@@ -80,24 +80,24 @@ class RealDir implements FsDir {
     try {
       const h = await this.handle.getDirectoryHandle(name, { create });
       return new RealDir(h);
-    } catch {
-      return null;
+    } catch (error) {
+      if (!create && (error as { name?: string })?.name === 'NotFoundError')
+        return null;
+      throw error;
     }
   }
   async getFile(name: string, create = false): Promise<FsFile | null> {
     try {
       const h = await this.handle.getFileHandle(name, { create });
       return new RealFile(h);
-    } catch {
-      return null;
+    } catch (error) {
+      if (!create && (error as { name?: string })?.name === 'NotFoundError')
+        return null;
+      throw error;
     }
   }
   async removeEntry(name: string, recursive = false): Promise<void> {
-    try {
-      await this.handle.removeEntry(name, { recursive });
-    } catch {
-      /* already gone — ignore */
-    }
+    await this.handle.removeEntry(name, { recursive });
   }
   async listEntries(): Promise<FsEntry[]> {
     const out: FsEntry[] = [];

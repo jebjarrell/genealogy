@@ -67,7 +67,9 @@ export function AttachPersonModal() {
   // couple and silently make them a parent of its children.
   const candidates: FamilyCandidate[] =
     attach.relation === 'parent'
-      ? candidateFamiliesForParent(model, attach.personId)
+      ? candidateFamiliesForParent(model, attach.personId).filter(
+          (f) => f.spouseIds.length < 2,
+        )
       : attach.relation === 'child'
         ? candidateFamiliesForChild(model, attach.personId)
         : candidateFamiliesForSpouse(model, attach.personId);

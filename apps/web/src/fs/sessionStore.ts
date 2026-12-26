@@ -1,6 +1,7 @@
 import type { EditOp } from '@genealogy/core';
 import type { ProjectSettings, SarChecklistState } from './project.js';
 import {
+  openDb,
   idbAvailable,
   idbDelete,
   idbGet,
@@ -29,6 +30,12 @@ export interface SessionProjectRecord {
   updatedAt: string;
 }
 
+export class ProjectConflictError extends Error {
+  constructor() {
+    super('Browser project changed.');
+  }
+}
+
 export interface SessionStore {
   /** False when the browser gives us no durable storage; all calls become no-ops. */
   available(): boolean;
@@ -39,11 +46,18 @@ export interface SessionStore {
   deleteSource(hash: string): Promise<void>;
 
   /** Returns false when the write did not land. */
-  putProject(record: SessionProjectRecord): Promise<boolean>;
+  putProject(
+    record: SessionProjectRecord,
+    expected?: SessionProjectRecord | null,
+  ): Promise<boolean>;
   getProject(name: string): Promise<SessionProjectRecord | null>;
   listProjects(): Promise<SessionProjectRecord[]>;
-  deleteProject(name: string): Promise<void>;
-  renameProject(from: string, to: string): Promise<SessionProjectRecord | null>;
+  deleteProject(name: string, expected?: SessionProjectRecord): Promise<void>;
+  renameProject(
+    from: string,
+    to: string,
+    expected?: SessionProjectRecord,
+  ): Promise<SessionProjectRecord | null>;
 
   getLastProject(): Promise<string | null>;
   setLastProject(name: string | null): Promise<void>;
@@ -74,8 +88,40 @@ export class IdbSessionStore implements SessionStore {
     await idbDelete(STORE_SOURCES, hash);
   }
 
-  async putProject(record: SessionProjectRecord): Promise<boolean> {
-    return idbPut(STORE_PROJECTS, record.name, record);
+  async putProject(
+    record: SessionProjectRecord,
+    expected?: SessionProjectRecord | null,
+  ): Promise<boolean> {
+    if (expected === undefined) return idbPut(STORE_PROJECTS, record.name, record);
+    // Recheck under the write lock. Another tab can commit between our
+    // optimistic read and this transaction, even with the same updatedAt.
+    const db = await openDb();
+    if (!db) return false;
+    try {
+      return await new Promise<boolean>((resolve, reject) => {
+        const tx = db.transaction([STORE_PROJECTS, STORE_SOURCES], 'readwrite');
+        const projects = tx.objectStore(STORE_PROJECTS);
+        const read = projects.get(record.name);
+        let conflict = false;
+        tx.onabort = () =>
+          conflict ? reject(new ProjectConflictError()) : resolve(false);
+        tx.oncomplete = () => resolve(true);
+        read.onsuccess = () => {
+          if (JSON.stringify(read.result ?? null) !== JSON.stringify(expected)) {
+            conflict = true;
+            tx.abort();
+            return;
+          }
+          const source = tx.objectStore(STORE_SOURCES).getKey(record.sourceHash);
+          source.onsuccess = () => {
+            if (source.result === undefined) tx.abort();
+            else projects.put(record, record.name);
+          };
+        };
+      });
+    } finally {
+      db.close();
+    }
   }
 
   async getProject(name: string): Promise<SessionProjectRecord | null> {
@@ -86,19 +132,71 @@ export class IdbSessionStore implements SessionStore {
     return idbGetAll<SessionProjectRecord>(STORE_PROJECTS);
   }
 
-  async deleteProject(name: string): Promise<void> {
-    await idbDelete(STORE_PROJECTS, name);
-    if ((await this.getLastProject()) === name) await this.setLastProject(null);
+  async deleteProject(name: string, expected?: SessionProjectRecord): Promise<void> {
+    await this.moveOrRemove(name, null, expected);
   }
 
-  async renameProject(from: string, to: string): Promise<SessionProjectRecord | null> {
-    const record = await this.getProject(from);
-    if (!record) return null;
-    const renamed: SessionProjectRecord = { ...record, name: to };
-    if (!(await this.putProject(renamed))) return null;
-    await idbDelete(STORE_PROJECTS, from);
-    if ((await this.getLastProject()) === from) await this.setLastProject(to);
-    return renamed;
+  async renameProject(
+    from: string,
+    to: string,
+    expected?: SessionProjectRecord,
+  ): Promise<SessionProjectRecord | null> {
+    return this.moveOrRemove(from, to, expected);
+  }
+
+  /** Commit the name, last-project pointer and source reference together.
+   * A failed list read must never look like an unreferenced GEDCOM. */
+  private async moveOrRemove(
+    from: string,
+    to: string | null,
+    expected?: SessionProjectRecord,
+  ): Promise<SessionProjectRecord | null> {
+    const db = await openDb();
+    if (!db) {
+      if (expected) throw new Error('Browser storage unavailable.');
+      return null;
+    }
+    try {
+      return await new Promise<SessionProjectRecord | null>((resolve, reject) => {
+        const tx = db.transaction(
+          [STORE_PROJECTS, STORE_SOURCES, STORE_META],
+          'readwrite',
+        );
+        const projects = tx.objectStore(STORE_PROJECTS);
+        const meta = tx.objectStore(STORE_META);
+        let renamed: SessionProjectRecord | null = null;
+        tx.onabort = () => reject(tx.error ?? new Error('Browser project changed.'));
+        tx.oncomplete = () => resolve(renamed);
+        const list = projects.getAll();
+        list.onsuccess = () => {
+          const records = list.result as SessionProjectRecord[];
+          const current = records.find((r) => r.name === from);
+          if (expected && JSON.stringify(current) !== JSON.stringify(expected)) {
+            tx.abort();
+            return;
+          }
+          if (!current) return;
+          if (to !== null) {
+            if (records.some((r) => r.name.toLowerCase() === to.toLowerCase())) return;
+            renamed = { ...current, name: to };
+            projects.add(renamed, to);
+          } else if (
+            !records.some((r) => r.name !== from && r.sourceHash === current.sourceHash)
+          ) {
+            tx.objectStore(STORE_SOURCES).delete(current.sourceHash);
+          }
+          projects.delete(from);
+          const last = meta.get(LAST_PROJECT);
+          last.onsuccess = () => {
+            if (last.result !== from) return;
+            if (to === null) meta.delete(LAST_PROJECT);
+            else meta.put(to, LAST_PROJECT);
+          };
+        };
+      });
+    } finally {
+      db.close();
+    }
   }
 
   async getLastProject(): Promise<string | null> {

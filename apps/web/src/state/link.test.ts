@@ -81,14 +81,23 @@ describe('linkRelationship — joining an existing family', () => {
     expect(model.families.get('F1')!.childIds).toEqual(['I4']);
   });
 
-  it('adds a second parent to a family the child is already in', () => {
-    // Elizabeth is in F2 with Henry and Anne; add nobody new, but prove the
-    // join path works for a parent rather than a child.
+  it('refuses a third parent in a completed family', () => {
     link()('parent-child', { parentId: 'I6', childId: 'I5' }, 'F2');
 
-    expect(useStore.getState().model!.families.get('F2')!.spouseIds.sort()).toEqual([
+    expect(useStore.getState().model!.families.get('F2')!.spouseIds).toEqual([
       'I1',
       'I3',
+    ]);
+    expect(useStore.getState().ops).toHaveLength(0);
+  });
+
+  it('still accepts a second parent in an incomplete family', () => {
+    useStore
+      .getState()
+      .loadModel(parseGedcom(GED.replace('1 WIFE @I3@\n', '')), 'link.ged');
+    link()('parent-child', { parentId: 'I6', childId: 'I5' }, 'F2');
+    expect(useStore.getState().model!.families.get('F2')!.spouseIds).toEqual([
+      'I1',
       'I6',
     ]);
   });

@@ -6,6 +6,7 @@ import { parsePersonName } from '../gedcom/name.js';
 import { parseGedcomDate } from '../gedcom/date.js';
 import { internPlace } from '../gedcom/place.js';
 import { mergePersons } from './merge.js';
+import { invalidFamilyChange } from './link-validation.js';
 
 // The unified, non-destructive edit op-log (TRD §1.3 extension).
 //
@@ -122,6 +123,7 @@ export type EditOp =
 /** Shallow-clone the model's containers; values are replaced, never mutated. */
 function cloneModel(model: GenealogyModel): GenealogyModel {
   const next: GenealogyModel = {
+    ...model,
     persons: new Map(model.persons),
     families: new Map(model.families),
     events: new Map(model.events),
@@ -173,9 +175,24 @@ function applyEditPerson(model: GenealogyModel, op: EditPersonOp): GenealogyMode
   const next = cloneModel(model);
   const updated: Person = { ...existing, userSupplied: true };
   if (op.nameRaws !== undefined) {
-    updated.names = op.nameRaws.map((raw, i) => parsePersonName(raw, i === 0));
+    const remaining = [...existing.names];
+    updated.names = op.nameRaws.map((raw, i) => {
+      const name = parsePersonName(raw, i === 0);
+      const index = remaining.findIndex((n) => n.raw === raw);
+      if (index >= 0) name.sources = remaining.splice(index, 1)[0]!.sources ?? [];
+      return name;
+    });
+    // Keep the evidence for removed variants without claiming it proves a new name.
+    updated.sources = [
+      ...existing.sources,
+      ...remaining.flatMap((n) => n.sources ?? []),
+    ];
   }
-  if (op.sex !== undefined) updated.sex = op.sex;
+  if (op.sex !== undefined && op.sex !== existing.sex) {
+    updated.sex = op.sex;
+    updated.sources = [...updated.sources, ...(existing.sexSources ?? [])];
+    updated.sexSources = [];
+  }
   if (op.notes !== undefined) {
     if (op.notes.length > 0) updated.notes = [...op.notes];
     else delete updated.notes;
@@ -284,7 +301,8 @@ function applyLink(model: GenealogyModel, op: LinkRelationshipOp): GenealogyMode
     const parentOk = op.parentId !== undefined && next.persons.has(op.parentId);
     const childOk = op.childId !== undefined && next.persons.has(op.childId);
     if (!parentOk && !childOk) return model; // nothing to link
-    if (parentOk && !fam.spouseIds.includes(op.parentId!)) fam.spouseIds.push(op.parentId!);
+    if (parentOk && !fam.spouseIds.includes(op.parentId!))
+      fam.spouseIds.push(op.parentId!);
     if (childOk && !fam.childIds.includes(op.childId!)) fam.childIds.push(op.childId!);
     next.families.set(op.familyId, fam);
     if (parentOk) addSpouseLink(next, op.parentId!, op.familyId);
@@ -362,8 +380,10 @@ export function applyOp(model: GenealogyModel, op: EditOp): GenealogyModel {
       return applyAddEvent(model, op);
     case 'editEvent':
       return applyEditEvent(model, op);
-    case 'linkRelationship':
-      return applyLink(model, op);
+    case 'linkRelationship': {
+      const next = applyLink(model, op);
+      return invalidFamilyChange(model, next) ? model : next;
+    }
     case 'unlinkRelationship':
       return applyUnlink(model, op);
   }

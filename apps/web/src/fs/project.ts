@@ -82,7 +82,17 @@ export function parseProject(text: string): ProjectFile | null {
   }
   if (typeof raw !== 'object' || raw === null) return null;
   const r = raw as Partial<ProjectFile>;
-  if (r.format !== 'genealogy-graph/project') return null;
+  if (
+    r.format !== 'genealogy-graph/project' ||
+    r.version !== 1 ||
+    typeof r.name !== 'string' ||
+    !r.name ||
+    r.sourceFile !== 'source.ged' ||
+    (r.ops !== undefined && !Array.isArray(r.ops)) ||
+    (r.checklists !== undefined && !Array.isArray(r.checklists)) ||
+    (r.sourceHash !== undefined && typeof r.sourceHash !== 'string')
+  )
+    return null;
   return {
     format: 'genealogy-graph/project',
     version: 1,
@@ -101,4 +111,11 @@ export function parseProject(text: string): ProjectFile | null {
     },
     updatedAt: typeof r.updatedAt === 'string' ? r.updatedAt : new Date().toISOString(),
   };
+}
+
+/** Compare the editable payload, independent of storage timestamps and names. */
+export function projectRevision(
+  p: Pick<ProjectFile, 'ops' | 'checklists' | 'focalPersonId' | 'settings'>,
+): string {
+  return JSON.stringify([p.ops, p.checklists, p.focalPersonId, p.settings]);
 }

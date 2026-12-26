@@ -1,4 +1,8 @@
-import type { SessionProjectRecord, SessionStore } from './sessionStore.js';
+import {
+  ProjectConflictError,
+  type SessionProjectRecord,
+  type SessionStore,
+} from './sessionStore.js';
 
 // In-memory SessionStore for tests, mirroring IdbSessionStore's behaviour exactly.
 // jsdom has no IndexedDB, so this is how the session logic gets exercised -
@@ -56,8 +60,19 @@ export class MemSessionStore implements SessionStore {
     this.sources.delete(hash);
   }
 
-  async putProject(record: SessionProjectRecord): Promise<boolean> {
+  async putProject(
+    record: SessionProjectRecord,
+    expected?: SessionProjectRecord | null,
+  ): Promise<boolean> {
     if (!this.isAvailable || this.failWrites) return false;
+    if (expected !== undefined) {
+      if (
+        JSON.stringify(this.projects.get(record.name) ?? null) !==
+        JSON.stringify(expected)
+      )
+        throw new ProjectConflictError();
+      if (!this.sources.has(record.sourceHash)) return false;
+    }
     this.projects.set(record.name, structuredClone(record));
     return true;
   }
@@ -73,16 +88,34 @@ export class MemSessionStore implements SessionStore {
     return [...this.projects.values()].map((r) => structuredClone(r));
   }
 
-  async deleteProject(name: string): Promise<void> {
-    if (!this.isAvailable) return;
+  async deleteProject(name: string, expected?: SessionProjectRecord): Promise<void> {
+    if (!this.isAvailable || this.failWrites) return;
+    const current = this.projects.get(name);
+    if (expected && JSON.stringify(current) !== JSON.stringify(expected))
+      throw new Error('Browser project changed.');
     this.projects.delete(name);
+    if (
+      current &&
+      ![...this.projects.values()].some((r) => r.sourceHash === current.sourceHash)
+    )
+      this.sources.delete(current.sourceHash);
     if (this.last === name) this.last = null;
   }
 
-  async renameProject(from: string, to: string): Promise<SessionProjectRecord | null> {
+  async renameProject(
+    from: string,
+    to: string,
+    expected?: SessionProjectRecord,
+  ): Promise<SessionProjectRecord | null> {
     if (!this.isAvailable || this.failWrites) return null;
     const record = this.projects.get(from);
-    if (!record) return null;
+    if (expected && JSON.stringify(record) !== JSON.stringify(expected))
+      throw new Error('Browser project changed.');
+    if (
+      !record ||
+      [...this.projects.keys()].some((n) => n.toLowerCase() === to.toLowerCase())
+    )
+      return null;
     const renamed: SessionProjectRecord = { ...record, name: to };
     this.projects.set(to, structuredClone(renamed));
     this.projects.delete(from);

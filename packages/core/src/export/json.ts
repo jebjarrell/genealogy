@@ -7,6 +7,9 @@ export interface ExportedModelJson {
   format: 'genealogy-knowledge-graph/model';
   version: 1;
   header?: GenealogyModel['header'];
+  auxiliaryRecords?: GenealogyModel['auxiliaryRecords'];
+  unmappedCitations?: number;
+  warnings: GenealogyModel['warnings'];
   persons: unknown[];
   families: unknown[];
   events: unknown[];
@@ -18,6 +21,8 @@ export function exportModelJson(model: GenealogyModel): string {
   const payload: ExportedModelJson = {
     format: 'genealogy-knowledge-graph/model',
     version: 1,
+    auxiliaryRecords: model.auxiliaryRecords ?? [],
+    warnings: model.warnings,
     persons: [...model.persons.values()],
     families: [...model.families.values()],
     events: [...model.events.values()],

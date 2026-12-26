@@ -71,7 +71,8 @@ describe('SAR checklist evaluation — three-state proof', () => {
 
   it('a vault document proves a single link', () => {
     const proofs: Proof[] = [{ kind: 'document', linkKey: firstLink, docId: 'doc-1' }];
-    const e = evaluateChecklist(SAR_RULES, structure, proofs);
+    expect(evaluateChecklist(SAR_RULES, structure, proofs).proven).toBe(0);
+    const e = evaluateChecklist(SAR_RULES, structure, proofs, new Set(['doc-1']));
     const link = e.links.find((l) => l.link.key === firstLink)!;
     expect(link.status).toBe('sourced-by-document');
     expect(link.docId).toBe('doc-1');
@@ -79,11 +80,7 @@ describe('SAR checklist evaluation — three-state proof', () => {
   });
 
   it('a post-1985 record copy spans multiple consecutive generations', () => {
-    const span = [
-      linkKey('I11', 'I7'),
-      linkKey('I7', 'I3'),
-      linkKey('I3', 'I1'),
-    ];
+    const span = [linkKey('I11', 'I7'), linkKey('I7', 'I3'), linkKey('I3', 'I1')];
     const proofs: Proof[] = [
       {
         kind: 'record-copy',
@@ -161,7 +158,10 @@ describe('SAR checklist evaluation — three-state proof', () => {
       ),
       { kind: 'document', linkKey: SERVICE_KEY, docId: 'service-doc' },
     ];
-    const e = evaluateChecklist(SAR_RULES, structure, proofs);
+    const available = new Set(
+      proofs.flatMap((p) => (p.kind === 'document' ? [p.docId] : [])),
+    );
+    const e = evaluateChecklist(SAR_RULES, structure, proofs, available);
     expect(e.completeness).toBe(1);
     expect(e.unprovenLinks).toHaveLength(0);
     expect(e.proven).toBe(e.total);

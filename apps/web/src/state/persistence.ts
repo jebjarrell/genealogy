@@ -1,6 +1,10 @@
-import type { SessionProjectRecord, SessionStore } from '../fs/sessionStore.js';
+import {
+  ProjectConflictError,
+  type SessionProjectRecord,
+  type SessionStore,
+} from '../fs/sessionStore.js';
 import type { Workspace } from '../fs/workspace.js';
-import type { ProjectFile } from '../fs/project.js';
+import { projectRevision, type ProjectFile } from '../fs/project.js';
 
 // Autosave orchestration, kept out of store.ts so the store stays about state
 // and this stays about durability.
@@ -27,6 +31,7 @@ export type FolderStatus =
   | 'connected'
   | 'needs-permission'
   | 'error'
+  | 'revision-conflict'
   | 'name-conflict';
 
 export const SESSION_DEBOUNCE_MS = 300;
@@ -147,28 +152,17 @@ export interface SaveSchedulerOptions {
 export class SaveScheduler {
   private readonly sessionSave: Debounced;
   private readonly folderSave: Debounced;
-  /** Hashes already confirmed written this session, so a large GEDCOM is stored once. */
+  private folderBase: { name: string; revision: string } | null = null;
+  /** Hashes already confirmed written during this project session. */
   private readonly storedSources = new Set<string>();
   /** The session store the cache above was built against; see runSession(). */
   private lastSession: SessionStore | null = null;
-  /**
-   * This tab's claim on the record it last wrote: the project name and the
-   * updatedAt we wrote for it. The scheduler only ever writes one project -
-   * the currently open one - so a single claim (not one per name) is enough,
-   * and it self-invalidates on rename or project switch: the next run's
-   * snapshot carries a different `record.name`, the claim's name no longer
-   * matches, and the check below is skipped rather than compared against
-   * unrelated data. That matters because `renameProject` is the only other
-   * writer of a project record: it moves the record to a new key while
-   * preserving `updatedAt`, so a claim keyed by the *old* name would compare
-   * cleanly-renamed data against a claim that was never updated for it - a
-   * false conflict on a single healthy tab (fix round 1, finding 1). Null
-   * means no claim at all: first save this session, or the session store
-   * instance changed since (see runSession()). Either way there is nothing
-   * to compare against, so a healthy single-tab session is never blocked
-   * spuriously.
-   */
-  private claim: { name: string; updatedAt: string } | null = null;
+  /** The revision we read or last saved, scoped to the current project. */
+  private claim: {
+    name: string;
+    updatedAt: string;
+    revision: string | undefined;
+  } | null = null;
   /**
    * The project a conflict latched on, or null for none. Latched rather than
    * per-cycle: a losing tab must stop saving *that project* permanently, not
@@ -229,9 +223,12 @@ export class SaveScheduler {
    * Either way the state this tab would go on to write is the winner's, not
    * the stale state the latch was protecting against.
    */
-  noteOpened(name: string, updatedAt: string | null): void {
+  noteOpened(name: string, updatedAt: string | null, revision?: string): void {
+    this.folderBase = revision === undefined ? null : { name, revision };
     this.syncSession(this.opts.session());
-    this.claim = updatedAt ? { name, updatedAt } : null;
+    // A previous project may have released the last reference to these bytes.
+    this.storedSources.clear();
+    this.claim = updatedAt ? { name, updatedAt, revision } : null;
     this.conflictedProject = null;
   }
 
@@ -266,6 +263,11 @@ export class SaveScheduler {
   schedule(): void {
     this.sessionSave.schedule();
     this.folderSave.schedule();
+  }
+
+  noteMirrored(name: string, revision: string): void {
+    if (this.opts.snapshot()?.record.name === name)
+      this.folderBase = { name, revision };
   }
 
   /** Write both targets now. Called on page hide and before switching projects. */
@@ -311,21 +313,19 @@ export class SaveScheduler {
 
     this.opts.onSaveState('saving', null);
     try {
-      // If the stored record has moved on from what we last wrote, another
-      // tab has written it since - stop rather than overwrite work we cannot
-      // see. A claim under a different name means this run is a rename or a
-      // project switch, not the project we staked the claim on - skip the
-      // check rather than compare it to unrelated data (see the `claim`
-      // field comment). No claim at all means nothing to compare against
-      // either way. Both cases leave a healthy single-tab session unblocked.
-      if (this.claim && this.claim.name === snap.record.name) {
-        const current = await session.getProject(snap.record.name);
-        if (current && current.updatedAt !== this.claim.updatedAt) {
-          this.conflictedProject = snap.record.name;
-          this.opts.onSaveState('error', null, 'conflict');
-          this.opts.onConflict?.(snap.record.name);
-          return;
-        }
+      const current = await session.getProject(snap.record.name);
+      const claim = this.claim?.name === snap.record.name ? this.claim : null;
+      const revision = projectRevision(snap.record);
+      const storedRevision = current ? projectRevision(current) : null;
+      if (
+        (current && current.sourceHash !== snap.record.sourceHash) ||
+        (claim &&
+          (!current ||
+            current.updatedAt !== claim.updatedAt ||
+            (claim.revision !== undefined && storedRevision !== claim.revision))) ||
+        (!claim && current && storedRevision !== revision)
+      ) {
+        throw new ProjectConflictError();
       }
 
       if (snap.sourceBytes && !this.storedSources.has(snap.record.sourceHash)) {
@@ -348,8 +348,13 @@ export class SaveScheduler {
         }
         this.storedSources.add(snap.record.sourceHash);
       }
+      if (claim && current && storedRevision === revision) {
+        await session.setLastProject(snap.record.name);
+        this.opts.onSaveState('saved', current.updatedAt);
+        return;
+      }
       const updatedAt = new Date().toISOString();
-      const ok = await session.putProject({ ...snap.record, updatedAt });
+      const ok = await session.putProject({ ...snap.record, updatedAt }, current);
       if (ok) {
         // Only point "last project" at a record that is actually there - a
         // failed write must not leave a dangling pointer that a later reload
@@ -358,12 +363,18 @@ export class SaveScheduler {
         // This is now our claim on the record: the next run compares the
         // stored updatedAt against this value to notice if another tab wrote
         // over it in between.
-        this.claim = { name: snap.record.name, updatedAt };
+        this.claim = { name: snap.record.name, updatedAt, revision };
         this.opts.onSaveState('saved', updatedAt);
       } else {
         this.opts.onSaveState('error', null, 'storage');
       }
-    } catch {
+    } catch (error) {
+      if (error instanceof ProjectConflictError) {
+        this.conflictedProject = snap.record.name;
+        this.opts.onSaveState('error', null, 'conflict');
+        this.opts.onConflict?.(snap.record.name);
+        return;
+      }
       this.opts.onSaveState('error', null, 'storage');
     }
   }
@@ -392,44 +403,13 @@ export class SaveScheduler {
     }
 
     try {
-      // A folder project that shares our name is not necessarily OUR project.
-      // saveProject rewrites project.json and never touches source.ged, so
-      // writing over a different tree leaves that tree's GEDCOM sitting
-      // beside our op-log and our hash: a project that replays foreign ops
-      // (applyOps is total - it skips what it cannot match, in silence) and
-      // mis-identifies itself the next time an import matches by content.
-      // Only a proven match is safe to write over - see compareSource, which
-      // settles the pre-hash '' placeholder from the bytes rather than
-      // reading it as consent.
-      const cmp = await workspace.compareSource(
-        snap.record.name,
-        snap.record.sourceHash,
-      );
-      if (cmp === 'absent') {
-        if (!snap.sourceBytes) {
-          // Cannot create the folder copy without a source to put in it.
-          // Unreachable through the store (every load path sets sourceBytes),
-          // but it is still a write that did not happen, so it is reported.
-          this.opts.onFolderState('error');
-          return;
-        }
-        await workspace.createProject(
-          snap.record.name,
-          snap.sourceBytes,
-          snap.record.sourceFileName,
-          snap.record.sourceHash,
-        );
-      } else if (cmp !== 'match') {
-        // Stop the mirror rather than corrupt it, and never in silence. This
-        // is a refusal, not a failure - the folder is fine and reconnecting
-        // would change nothing, so it gets its own status distinct from
-        // 'error' (drive unplugged / permission revoked / folder deleted).
-        // The session copy still holds the user's work either way.
-        this.opts.onFolderState('name-conflict');
-        return;
-      }
-      await workspace.saveProject(toProjectFile(snap.record));
-      this.opts.onFolderState('connected');
+      const file = toProjectFile(snap.record);
+      const revision = projectRevision(file);
+      const baseline =
+        this.folderBase?.name === file.name ? this.folderBase.revision : revision;
+      const result = await workspace.mirrorProject(file, snap.sourceBytes, baseline);
+      if (result === 'connected') this.noteMirrored(file.name, revision);
+      this.opts.onFolderState(result);
     } catch {
       // Drive unplugged, permission revoked, folder deleted. The session store
       // still has the work, so this is a status change, not a save failure.
