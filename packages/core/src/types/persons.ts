@@ -1,5 +1,5 @@
 import type { PersonName } from './names.js';
-import type { SourceCitation } from './sources.js';
+import type { GedcomField, SourceCitation } from './sources.js';
 
 export type Sex = 'male' | 'female' | 'unknown';
 
@@ -18,6 +18,8 @@ export interface Person {
   /** FAMC — the family they are a child in. */
   familyIdAsChild?: string;
   sources: SourceCitation[];
+  sexSources?: SourceCitation[];
+  media?: GedcomField[];
   notes?: string[];
   /**
    * Ids of person records merged into this one (provenance for the edit layer).

@@ -1,3 +1,4 @@
+import { getDescendants } from './traversal.js';
 import type { Graph, Path, PathStep } from '../types/graph.js';
 
 // Path enumeration — the centerpiece logic (TRD §6, §7.3).
@@ -134,6 +135,9 @@ export function enumerateAncestralPaths(
   let truncated = false;
 
   if (fromId === ancestorId) return { paths, truncated };
+  // A deep branch that cannot reach this ancestor did not cut short the search.
+  const onLine = new Set([ancestorId, ...getDescendants(graph, ancestorId)]);
+  if (!onLine.has(fromId)) return { paths, truncated };
 
   const visited = new Set<string>();
   const trail: string[] = [];
@@ -161,7 +165,7 @@ export function enumerateAncestralPaths(
     }
 
     for (const parent of graph.parentsOf.get(node) ?? []) {
-      if (!visited.has(parent)) visit(parent);
+      if (!visited.has(parent) && onLine.has(parent)) visit(parent);
     }
 
     trail.pop();

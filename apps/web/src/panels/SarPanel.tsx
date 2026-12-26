@@ -1,8 +1,10 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   SAR_RULES,
   SERVICE_KEY,
   generateChecklistStructure,
+  recordCopySpans,
+  validApprovalYear,
   evaluateChecklist,
   formatSarDate,
   formatSarPlace,
@@ -51,8 +53,14 @@ function sarVitals(
 function RecordCopyForm({
   onAdd,
   service,
+  structure,
+  start,
+  describeSpan,
 }: {
-  onAdd: (proof: Extract<Proof, { kind: 'record-copy' }>, generations: number) => void;
+  structure: ChecklistStructure;
+  start: string;
+  describeSpan: (keys: string[]) => string;
+  onAdd: (proof: Extract<Proof, { kind: 'record-copy' }>) => void;
   service: boolean;
 }) {
   const [society, setSociety] = useState<'SAR' | 'DAR'>('DAR');
@@ -62,8 +70,20 @@ function RecordCopyForm({
   const [generations, setGenerations] = useState('1');
   const [serviceProofCited, setServiceProofCited] = useState('');
 
-  const year = Number.parseInt(approvedYear, 10);
-  const valid = nationalNumber.trim() !== '' && patriotName.trim() !== '' && !Number.isNaN(year);
+  const [choice, setChoice] = useState('');
+  const year = Number(approvedYear);
+  const yearOk = /^\d{4}$/.test(approvedYear) && validApprovalYear(year);
+  const spans = recordCopySpans(
+    structure,
+    start,
+    /^[1-9]\d*$/.test(generations) ? Number(generations) : 0,
+  );
+  const selected =
+    spans.length === 1
+      ? spans[0]
+      : spans.find((span) => JSON.stringify(span) === choice);
+  const valid =
+    nationalNumber.trim() !== '' && patriotName.trim() !== '' && yearOk && !!selected;
 
   return (
     <div className="mt-1 space-y-1 rounded border border-blue-200 bg-blue-50 p-2 text-xs">
@@ -112,7 +132,28 @@ function RecordCopyForm({
           onChange={(e) => setServiceProofCited(e.target.value)}
         />
       )}
-      {!Number.isNaN(year) && year < SAR_RULES.recordCopyCutoffYear && (
+      {approvedYear && !yearOk && (
+        <p role="alert">Enter a four-digit approval year through the current year.</p>
+      )}
+      {!spans.length && (
+        <p role="alert">That span does not fit on a single path to the patriot.</p>
+      )}
+      {spans.length > 1 && (
+        <select
+          aria-label="Line of descent"
+          value={choice}
+          onChange={(e) => setChoice(e.target.value)}
+        >
+          <option value="">Choose a line of descent…</option>
+          {spans.map((span) => (
+            <option key={JSON.stringify(span)} value={JSON.stringify(span)}>
+              {describeSpan(span)}
+            </option>
+          ))}
+        </select>
+      )}
+      {selected && !service && <p>{describeSpan(selected)}</p>}
+      {yearOk && year < SAR_RULES.recordCopyCutoffYear && (
         <p className="text-[11px] text-amber-700">
           Pre-1985 — recorded but not sufficient alone.
         </p>
@@ -121,20 +162,17 @@ function RecordCopyForm({
         className="rounded bg-blue-600 px-2 py-0.5 font-semibold text-white hover:bg-blue-700 disabled:opacity-40"
         disabled={!valid}
         onClick={() =>
-          onAdd(
-            {
-              kind: 'record-copy',
-              coveredKeys: [],
-              society,
-              nationalNumber: nationalNumber.trim(),
-              patriotName: patriotName.trim(),
-              approvedYear: year,
-              ...(service && serviceProofCited.trim()
-                ? { serviceProofCited: serviceProofCited.trim() }
-                : {}),
-            },
-            Math.max(1, Number.parseInt(generations, 10) || 1),
-          )
+          onAdd({
+            kind: 'record-copy',
+            coveredKeys: selected!,
+            society,
+            nationalNumber: nationalNumber.trim(),
+            patriotName: patriotName.trim(),
+            approvedYear: year,
+            ...(service && serviceProofCited.trim()
+              ? { serviceProofCited: serviceProofCited.trim() }
+              : {}),
+          })
         }
       >
         Add record copy
@@ -159,36 +197,40 @@ function ChecklistCard({ checklist }: { checklist: SarChecklistState }) {
 
   const structure: ChecklistStructure | null = useMemo(() => {
     if (!graph || !focalPersonId) return null;
-    return generateChecklistStructure(SAR_RULES, graph, focalPersonId, checklist.patriotId);
+    return generateChecklistStructure(
+      SAR_RULES,
+      graph,
+      focalPersonId,
+      checklist.patriotId,
+    );
   }, [graph, focalPersonId, checklist.patriotId]);
 
   if (!model || !graph || !structure) return null;
 
-  const evaluation = evaluateChecklist(SAR_RULES, structure, checklist.proofs);
+  const available = new Set(workspace ? vaultDocs.map((doc) => doc.docId) : []);
+  const evaluation = evaluateChecklist(
+    SAR_RULES,
+    structure,
+    checklist.proofs,
+    available,
+  );
   const patriotName = model.persons.get(checklist.patriotId)
     ? primaryName(model.persons.get(checklist.patriotId)!)
     : checklist.patriotId;
-  const pct = Math.round(evaluation.completeness * 100);
+  const pct =
+    evaluation.completeness === null ? null : Math.floor(evaluation.completeness * 100);
 
   const nameOf = (id: string) =>
     model.persons.get(id) ? primaryName(model.persons.get(id)!) : id;
 
-  /** Add a record copy covering `generations` consecutive links starting at `startKey`. */
-  const addRecordCopy = (
-    startKey: string,
-    proof: Extract<Proof, { kind: 'record-copy' }>,
-    generations: number,
-  ) => {
-    let coveredKeys: string[];
-    if (startKey === SERVICE_KEY) {
-      coveredKeys = [SERVICE_KEY];
-    } else {
-      const startIdx = structure.links.findIndex((l) => l.key === startKey);
-      coveredKeys = structure.links
-        .slice(startIdx, startIdx + generations)
-        .map((l) => l.key);
-    }
-    addChecklistProof(checklist.id, { ...proof, coveredKeys });
+  const describeSpan = (keys: string[]) => {
+    const chain = keys.map((key) => structure.links.find((l) => l.key === key)!);
+    return [chain[0]!.childId, ...chain.map((link) => link.parentId)]
+      .map(nameOf)
+      .join(' → ');
+  };
+  const addRecordCopy = (proof: Proof) => {
+    addChecklistProof(checklist.id, proof);
     setRecordCopyFor(null);
   };
 
@@ -200,7 +242,8 @@ function ChecklistCard({ checklist }: { checklist: SarChecklistState }) {
             className="rounded border border-gray-300 px-1 py-0.5 text-xs"
             value=""
             onChange={(e) => {
-              if (e.target.value) linkDocumentToChecklist(checklist.id, key, e.target.value);
+              if (e.target.value)
+                linkDocumentToChecklist(checklist.id, key, e.target.value);
             }}
           >
             <option value="">Link vault document…</option>
@@ -212,7 +255,9 @@ function ChecklistCard({ checklist }: { checklist: SarChecklistState }) {
           </select>
         ) : (
           <span className="text-[11px] text-gray-400">
-            {workspace ? 'No vault documents yet' : 'Connect a workspace to link documents'}
+            {workspace
+              ? 'No vault documents yet'
+              : 'Connect a workspace to link documents'}
           </span>
         )}
         <button
@@ -223,7 +268,13 @@ function ChecklistCard({ checklist }: { checklist: SarChecklistState }) {
         </button>
       </div>
       {recordCopyFor === key && (
-        <RecordCopyForm service={service} onAdd={(p, g) => addRecordCopy(key, p, g)} />
+        <RecordCopyForm
+          service={service}
+          start={key}
+          structure={structure}
+          describeSpan={describeSpan}
+          onAdd={addRecordCopy}
+        />
       )}
     </div>
   );
@@ -237,18 +288,24 @@ function ChecklistCard({ checklist }: { checklist: SarChecklistState }) {
           <div className="min-w-0">
             <div className="text-sm font-medium text-gray-800">
               {nameOf(link.childId)} → {nameOf(link.parentId)}
-              <span className="ml-1 text-[11px] text-gray-400">gen {link.generation}</span>
+              <span className="ml-1 text-[11px] text-gray-400">
+                gen {link.generation}
+              </span>
             </div>
-            <div className="text-[11px] text-gray-400">{sarVitals(model, link.parentId)}</div>
+            <div className="text-[11px] text-gray-400">
+              {sarVitals(model, link.parentId)}
+            </div>
           </div>
-          <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${badge.cls}`}>
+          <span
+            className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${badge.cls}`}
+          >
             {badge.label}
           </span>
         </div>
         {ev.recordCopy && (
           <div className="mt-0.5 text-[11px] text-gray-500">
-            {ev.recordCopy.society}# {ev.recordCopy.nationalNumber} · {ev.recordCopy.patriotName} ·{' '}
-            {ev.recordCopy.approvedYear}
+            {ev.recordCopy.society}# {ev.recordCopy.nationalNumber} ·{' '}
+            {ev.recordCopy.patriotName} · {ev.recordCopy.approvedYear}
             {!ev.recordCopy.sufficient && (
               <span className="text-amber-700"> — pre-1985, insufficient alone</span>
             )}
@@ -284,7 +341,9 @@ function ChecklistCard({ checklist }: { checklist: SarChecklistState }) {
           <p className="text-xs text-gray-500">
             {structure.reachable
               ? `${structure.links.length} lineage link${structure.links.length === 1 ? '' : 's'} + service`
-              : 'Patriot is not an ancestor of the focal person.'}
+              : structure.truncated
+                ? 'No route found within the search limit.'
+                : 'Patriot is not an ancestor of the focal person.'}
             {structure.truncated && ' · line capped'}
           </p>
         </div>
@@ -296,46 +355,63 @@ function ChecklistCard({ checklist }: { checklist: SarChecklistState }) {
         </button>
       </div>
 
-      {/* completeness */}
-      <div className="mt-2">
-        <div className="flex items-center justify-between text-xs text-gray-600">
-          <span>
-            {evaluation.proven} / {evaluation.total} proven
-          </span>
-          <span>{pct}%</span>
+      {structure.truncated && (
+        <p role="alert">Search incomplete. Only the links found are shown.</p>
+      )}
+      {structure.reachable && pct !== null && (
+        <div className="mt-2">
+          <div className="flex items-center justify-between text-xs text-gray-600">
+            <span>
+              {evaluation.proven} / {evaluation.total} items with evidence
+            </span>
+            <span>{pct}%</span>
+          </div>
+          <div className="mt-0.5 h-2 w-full overflow-hidden rounded-full bg-gray-200">
+            <div
+              className={`h-full ${pct === 100 ? 'bg-emerald-500' : 'bg-blue-500'}`}
+              style={{ width: `${pct}%` }}
+            />
+          </div>
         </div>
-        <div className="mt-0.5 h-2 w-full overflow-hidden rounded-full bg-gray-200">
-          <div
-            className={`h-full ${pct === 100 ? 'bg-emerald-500' : 'bg-blue-500'}`}
-            style={{ width: `${pct}%` }}
-          />
-        </div>
-      </div>
+      )}
 
       {/* service item */}
-      <div className="mt-3 rounded border border-amber-200 bg-amber-50 p-2">
-        <div className="flex items-start justify-between gap-2">
-          <div>
-            <div className="text-sm font-semibold text-gray-800">{SAR_RULES.serviceItemLabel}</div>
-            {evaluation.service.citation && (
-              <div className="text-[11px] text-gray-600">{evaluation.service.citation}</div>
-            )}
-            {evaluation.service.recordCopy && (
-              <div className="text-[11px] text-gray-500">
-                {evaluation.service.recordCopy.society}# {evaluation.service.recordCopy.nationalNumber} ·{' '}
-                {evaluation.service.recordCopy.approvedYear}
-                {!evaluation.service.recordCopy.sufficient && (
-                  <span className="text-amber-700"> — pre-1985, insufficient alone</span>
-                )}
+      {structure.reachable && (
+        <div className="mt-3 rounded border border-amber-200 bg-amber-50 p-2">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <div className="text-sm font-semibold text-gray-800">
+                {SAR_RULES.serviceItemLabel}
               </div>
-            )}
+              {evaluation.service.citation && (
+                <div className="text-[11px] text-gray-600">
+                  {evaluation.service.citation}
+                </div>
+              )}
+              {evaluation.service.recordCopy && (
+                <div className="text-[11px] text-gray-500">
+                  {evaluation.service.recordCopy.society}#{' '}
+                  {evaluation.service.recordCopy.nationalNumber} ·{' '}
+                  {evaluation.service.recordCopy.approvedYear}
+                  {!evaluation.service.recordCopy.sufficient && (
+                    <span className="text-amber-700">
+                      {' '}
+                      — pre-1985, insufficient alone
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+            <span
+              className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${serviceBadge.cls}`}
+            >
+              {serviceBadge.label}
+            </span>
           </div>
-          <span className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold uppercase ${serviceBadge.cls}`}>
-            {serviceBadge.label}
-          </span>
+          {evaluation.service.status === 'unproven' &&
+            renderProofControls(SERVICE_KEY, true)}
         </div>
-        {evaluation.service.status === 'unproven' && renderProofControls(SERVICE_KEY, true)}
-      </div>
+      )}
 
       {/* lineage links */}
       {structure.reachable && (
@@ -359,6 +435,14 @@ function ChecklistCard({ checklist }: { checklist: SarChecklistState }) {
                     ? `Document → ${p.linkKey === SERVICE_KEY ? 'service' : p.linkKey}`
                     : `${p.society}# ${p.nationalNumber} (${p.approvedYear}) covers ${p.coveredKeys.length} item(s)`}
                 </span>
+                {evaluation.excluded.includes(p) && (
+                  <span className="text-amber-800">
+                    {p.kind === 'document' && !available.has(p.docId)
+                      ? 'Document unavailable'
+                      : 'Check line or approval details'}{' '}
+                    — excluded
+                  </span>
+                )}
                 <button
                   className="shrink-0 text-red-600 hover:underline"
                   onClick={() => removeChecklistProof(checklist.id, i)}
@@ -380,6 +464,10 @@ export function SarPanel() {
   const detailPersonId = useStore((s) => s.detailPersonId);
   const checklists = useStore((s) => s.checklists);
   const createChecklist = useStore((s) => s.createChecklist);
+  const refreshVault = useStore((s) => s.refreshVault);
+  useEffect(() => {
+    void refreshVault();
+  }, [refreshVault]);
 
   if (!model) {
     return (
@@ -408,8 +496,9 @@ export function SarPanel() {
           <h2 className="text-lg font-bold text-gray-900">SAR proof checklist</h2>
           <p className="text-sm text-gray-500">
             Sons of the American Revolution. Select a patriot ancestor in your tree; the
-            child-to-parent links and the patriot’s service item are tracked with three-state
-            proof. Lineage stops at the patriot.
+            child-to-parent links and the patriot’s service item are tracked with
+            three-state proof. Progress tracks attached evidence. Review each document
+            to confirm what it proves.
           </p>
         </div>
 
@@ -435,8 +524,8 @@ export function SarPanel() {
 
         {checklists.length === 0 ? (
           <p className="rounded border border-dashed border-gray-300 p-4 text-sm text-gray-500">
-            No checklists yet. Select your patriot ancestor in the graph, then “Use as patriot
-            ancestor”.
+            No checklists yet. Select your patriot ancestor in the graph, then “Use as
+            patriot ancestor”.
           </p>
         ) : (
           <div className="space-y-4">

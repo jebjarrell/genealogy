@@ -154,10 +154,19 @@ function FolderBanner() {
   if (
     folderStatus !== 'error' &&
     folderStatus !== 'needs-permission' &&
+    folderStatus !== 'revision-conflict' &&
     folderStatus !== 'name-conflict'
   )
     return null;
 
+  if (folderStatus === 'revision-conflict') {
+    return (
+      <div role="alert" className="bg-amber-50 px-4 py-2 text-sm text-amber-900">
+        The folder has different edits for “{projectName}”. Mirroring stopped. Rename
+        the browser project to keep both versions, then open the original folder copy.
+      </div>
+    );
+  }
   if (folderStatus === 'name-conflict') {
     return (
       <div className="flex items-center justify-between gap-3 border-b border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-900">

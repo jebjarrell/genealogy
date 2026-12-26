@@ -131,10 +131,12 @@ describe('project (de)serialization', () => {
 describe('Workspace — source hashing for import matching', () => {
   it('stores a sourceHash on create and reports it in summaries', async () => {
     const ws = new Workspace(new MemDir());
-    await ws.createProject('Hashed', GED, 'h.ged', 'deadbeef');
-    expect((await ws.openProject('Hashed'))!.project.sourceHash).toBe('deadbeef');
+    await ws.createProject('Hashed', GED, 'h.ged', await sha256Hex(GED));
+    expect((await ws.openProject('Hashed'))!.project.sourceHash).toBe(
+      await sha256Hex(GED),
+    );
     expect(await ws.listProjectSummaries()).toEqual([
-      { name: 'Hashed', sourceHash: 'deadbeef' },
+      { name: 'Hashed', sourceHash: await sha256Hex(GED) },
     ]);
   });
 
@@ -151,12 +153,12 @@ describe('Workspace — source hashing for import matching', () => {
 
   it('skips unreadable project folders when summarizing', async () => {
     const ws = new Workspace(new MemDir());
-    await ws.createProject('Good', GED, 'g.ged', 'aaa');
+    await ws.createProject('Good', GED, 'g.ged', await sha256Hex(GED));
     // A folder with no project.json - e.g. one the user created by hand.
     const projects = await ws.root.getDir('projects', true);
     await projects!.getDir('Empty', true);
     expect(await ws.listProjectSummaries()).toEqual([
-      { name: 'Good', sourceHash: 'aaa' },
+      { name: 'Good', sourceHash: await sha256Hex(GED) },
     ]);
   });
 
@@ -169,35 +171,39 @@ describe('Workspace — source hashing for import matching', () => {
   // and our op-log gets written beside a stranger's source.ged.
   it('summarizes from the temp file when project.json is present but truncated', async () => {
     const ws = new Workspace(new MemDir());
-    await ws.createProject('Interrupted', GED, 'i.ged', 'good-hash');
+    await ws.createProject('Interrupted', GED, 'i.ged', await sha256Hex(GED));
     const projects = await ws.root.getDir('projects', false);
     const dir = await projects!.getDir('Interrupted', false);
     // Exactly what a drive disconnect between truncate and write leaves behind.
     const tmp = await dir!.getFile('project.json.tmp', true);
     await tmp!.write(
-      serializeProject(newProject('Interrupted', 'i.ged', 'source.ged', 'good-hash')),
+      serializeProject(
+        newProject('Interrupted', 'i.ged', 'source.ged', await sha256Hex(GED)),
+      ),
     );
     const main = await dir!.getFile('project.json', true);
     await main!.write('');
 
     expect(await ws.projectSummary('Interrupted')).toEqual({
       name: 'Interrupted',
-      sourceHash: 'good-hash',
+      sourceHash: await sha256Hex(GED),
     });
     // ...and the same recovery openProject already had.
-    expect((await ws.openProject('Interrupted'))!.project.sourceHash).toBe('good-hash');
+    expect((await ws.openProject('Interrupted'))!.project.sourceHash).toBe(
+      await sha256Hex(GED),
+    );
   });
 
   it('skips malformed project.json when summarizing', async () => {
     const ws = new Workspace(new MemDir());
-    await ws.createProject('Good', GED, 'g.ged', 'bbb');
+    await ws.createProject('Good', GED, 'g.ged', await sha256Hex(GED));
     // A folder with broken project.json - parseProject returns null on bad JSON.
     const projects = await ws.root.getDir('projects', true);
     const badDir = await projects!.getDir('Bad', true);
     const badFile = await badDir!.getFile('project.json', true);
     await badFile!.write('{not valid json}');
     expect(await ws.listProjectSummaries()).toEqual([
-      { name: 'Good', sourceHash: 'bbb' },
+      { name: 'Good', sourceHash: await sha256Hex(GED) },
     ]);
   });
 });
@@ -209,12 +215,12 @@ describe('Workspace — compareSource (is this folder project mine?)', () => {
   });
 
   it('reports absent when no such project folder exists', async () => {
-    expect(await ws.compareSource('Nope', 'h1')).toBe('absent');
+    expect(await ws.compareSource('Nope', await sha256Hex(GED))).toBe('absent');
   });
 
   it('matches a declared hash and rejects a different one', async () => {
-    await ws.createProject('P', GED, 'p.ged', 'h1');
-    expect(await ws.compareSource('P', 'h1')).toBe('match');
+    await ws.createProject('P', GED, 'p.ged', await sha256Hex(GED));
+    expect(await ws.compareSource('P', await sha256Hex(GED))).toBe('match');
     expect(await ws.compareSource('P', 'h2')).toBe('differs');
   });
 
@@ -229,20 +235,22 @@ describe('Workspace — compareSource (is this folder project mine?)', () => {
   });
 
   it('recovers the declared hash from the temp file when project.json is truncated', async () => {
-    await ws.createProject('P', GED, 'p.ged', 'h1');
+    await ws.createProject('P', GED, 'p.ged', await sha256Hex(GED));
     const projects = await ws.root.getDir('projects', false);
     const dir = await projects!.getDir('P', false);
     const tmp = await dir!.getFile('project.json.tmp', true);
-    await tmp!.write(serializeProject(newProject('P', 'p.ged', 'source.ged', 'h1')));
+    await tmp!.write(
+      serializeProject(newProject('P', 'p.ged', 'source.ged', await sha256Hex(GED))),
+    );
     await (await dir!.getFile('project.json', true))!.write('');
 
-    expect(await ws.compareSource('P', 'h1')).toBe('match');
+    expect(await ws.compareSource('P', await sha256Hex(GED))).toBe('match');
     expect(await ws.compareSource('P', 'h2')).toBe('differs');
   });
 
   it('reports unknown when nothing in the folder identifies the tree', async () => {
     const projects = await ws.root.getDir('projects', true);
     await projects!.getDir('Handmade', true); // no project.json, no source.ged
-    expect(await ws.compareSource('Handmade', 'h1')).toBe('unknown');
+    expect(await ws.compareSource('Handmade', await sha256Hex(GED))).toBe('unknown');
   });
 });

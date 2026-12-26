@@ -20,6 +20,7 @@ import type {
 import { parseGedcomDate } from './date.js';
 import { internPlace } from './place.js';
 import { parsePersonName, parseSex } from './name.js';
+import type { GedcomField } from '../types/sources.js';
 
 /**
  * A minimal, local view of read-gedcom's tree node. Declaring it here (rather
@@ -125,11 +126,34 @@ function extractPlace(
   return internPlace(places, raw);
 }
 
+// Mark captured citations by node identity. Weak references let the parser's
+// temporary tree be collected without retaining it in the edited model.
+const retainedCitations = new WeakSet<RawNode>();
+
+function countUnmappedCitations(node: RawNode): number {
+  if (node.tag === 'SOUR' && !retainedCitations.has(node)) return 1;
+  return node.children.reduce(
+    (count, child) => count + countUnmappedCitations(child),
+    0,
+  );
+}
+
+function preserve(node: RawNode): GedcomField {
+  if (node.tag === 'SOUR') retainedCitations.add(node);
+  const field: GedcomField = { tag: node.tag ?? '' };
+  if (node.pointer) field.pointer = node.pointer;
+  if (node.value != null) field.value = node.value;
+  if (node.children.length) field.children = node.children.map(preserve);
+  return field;
+}
+
 function extractSources(node: RawNode): SourceCitation[] {
   return childrenByTag(node, 'SOUR').map((sourNode) => {
+    retainedCitations.add(sourNode);
     const value = sourNode.value ?? '';
     const citation: SourceCitation = { raw: value };
-    if (value.startsWith('@')) citation.sourceId = stripXref(value);
+    if (/^@[^@]+@$/.test(value)) citation.sourceId = stripXref(value);
+    if (sourNode.children.length) citation.details = sourNode.children.map(preserve);
     const page = firstValue(sourNode, 'PAGE');
     if (page !== undefined) citation.page = page;
     return citation;
@@ -150,6 +174,7 @@ function buildEvent(
     rawTag: node.tag ?? '',
     participants,
     sources: extractSources(node),
+    media: childrenByTag(node, 'OBJE').map(preserve),
   };
   const dateRaw = firstValue(node, 'DATE');
   if (dateRaw !== undefined) event.date = parseGedcomDate(dateRaw);
@@ -187,9 +212,10 @@ function parseIndividual(node: RawNode, model: GenealogyModel): void {
     return;
   }
 
-  const names: PersonName[] = childrenByTag(node, 'NAME').map((nameNode, i) =>
-    parsePersonName(nameNode.value ?? '', i === 0),
-  );
+  const names: PersonName[] = childrenByTag(node, 'NAME').map((nameNode, i) => ({
+    ...parsePersonName(nameNode.value ?? '', i === 0),
+    sources: extractSources(nameNode),
+  }));
   if (names.length === 0) {
     model.warnings.push({
       severity: 'info',
@@ -203,6 +229,8 @@ function parseIndividual(node: RawNode, model: GenealogyModel): void {
     externalId: node.pointer ?? `@${id}@`,
     names,
     sex: parseSex(firstValue(node, 'SEX')),
+    sexSources: childrenByTag(node, 'SEX').flatMap(extractSources),
+    media: childrenByTag(node, 'OBJE').map(preserve),
     eventIds: [],
     familyIdsAsSpouse: childrenByTag(node, 'FAMS').map((c) => stripXref(c.value)),
     sources: extractSources(node),
@@ -226,7 +254,7 @@ function parseIndividual(node: RawNode, model: GenealogyModel): void {
   if (notes.length > 0) person.notes = notes;
 
   // Events: known event tags, plus a defensive 'other' fallback for unknown
-  // tags that carry a DATE or PLACe (so vendor event tags are not lost).
+  // tags that carry a DATE, PLACe, or SOURce (so vendor event tags are not lost).
   const eventCounters = new Map<string, number>();
   for (const child of node.children) {
     const tag = child.tag ?? '';
@@ -245,6 +273,7 @@ function parseIndividual(node: RawNode, model: GenealogyModel): void {
       const looksLikeEvent =
         firstChild(child, 'DATE') !== undefined ||
         firstChild(child, 'PLAC') !== undefined ||
+        firstChild(child, 'SOUR') !== undefined ||
         tag === 'EVEN';
       if (!looksLikeEvent) {
         model.warnings.push({
@@ -291,6 +320,8 @@ function parseFamily(node: RawNode, model: GenealogyModel): void {
     spouseIds,
     childIds,
     marriageEventIds: [],
+    sources: extractSources(node),
+    media: childrenByTag(node, 'OBJE').map(preserve),
   };
 
   const eventCounters = new Map<string, number>();
@@ -375,6 +406,9 @@ export function parseGedcom(input: string | ArrayBuffer | Uint8Array): Genealogy
   }
 
   for (const record of root.children) {
+    if (record.tag && !['HEAD', 'TRLR', 'INDI', 'FAM'].includes(record.tag)) {
+      (model.auxiliaryRecords ??= []).push(preserve(record));
+    }
     switch (record.tag) {
       case 'HEAD':
         model.header = parseHeader(record);
@@ -397,11 +431,24 @@ export function parseGedcom(input: string | ArrayBuffer | Uint8Array): Genealogy
         if (record.tag) {
           warnings.push({
             severity: 'info',
-            message: `Unrecognized top-level record ${record.tag} was ignored.`,
+            message: `Retained unrecognized top-level record ${record.tag} for export.`,
             context: record.pointer ?? undefined,
           });
         }
     }
+  }
+
+  let unmapped = 0;
+  for (const record of root.children) {
+    if (record.tag === 'INDI' || record.tag === 'FAM')
+      unmapped += countUnmappedCitations(record);
+  }
+  if (unmapped) {
+    model.unmappedCitations = unmapped;
+    warnings.push({
+      severity: 'warning',
+      message: `Found ${unmapped} citation(s) on unsupported fields. GEDCOM export is disabled to prevent evidence loss.`,
+    });
   }
 
   validateReferences(model);

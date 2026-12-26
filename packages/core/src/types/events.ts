@@ -1,6 +1,6 @@
 import type { GenealogicalDate } from './dates.js';
 import type { Place } from './places.js';
-import type { SourceCitation } from './sources.js';
+import type { GedcomField, SourceCitation } from './sources.js';
 
 // Events are first-class entities, NOT edges on people (TRD §5.2).
 
@@ -29,6 +29,7 @@ export interface Event {
   participants: string[];
   description?: string;
   sources: SourceCitation[];
+  media?: GedcomField[];
   /** True when added/edited by the user (edit layer); never set by the parser. */
   userSupplied?: boolean;
 }

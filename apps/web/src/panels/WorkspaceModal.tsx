@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useStore } from '../state/store.js';
 import { isFileSystemAccessSupported } from '../fs/fsa.js';
 
@@ -9,6 +9,13 @@ import { isFileSystemAccessSupported } from '../fs/fsa.js';
 export function WorkspaceModal({ onClose }: { onClose: () => void }) {
   const workspace = useStore((s) => s.workspace);
   const workspaceName = useStore((s) => s.workspaceName);
+  const notice = useStore((s) => s.notice);
+  const locations = useStore((s) => s.projectLocations);
+  const refreshProjects = useStore((s) => s.refreshProjects);
+  const session = useStore((s) => s.session);
+  useEffect(() => {
+    if (workspace || session) void refreshProjects();
+  }, [workspace, session, refreshProjects]);
   const projects = useStore((s) => s.projects);
   const projectName = useStore((s) => s.projectName);
   const connectWorkspace = useStore((s) => s.connectWorkspace);
@@ -27,6 +34,8 @@ export function WorkspaceModal({ onClose }: { onClose: () => void }) {
   // the rest of the app. One name at a time: arming a second row disarms the
   // first, and the armed row names what is about to be destroyed.
   const [pendingDelete, setPendingDelete] = useState<string | null>(null);
+
+  useEffect(() => setPendingDelete(null), [locations]);
 
   const supported = isFileSystemAccessSupported();
 
@@ -90,6 +99,11 @@ export function WorkspaceModal({ onClose }: { onClose: () => void }) {
           </section>
 
           <>
+            {notice && (
+              <p role="status" className="text-sm text-amber-900">
+                {notice}
+              </p>
+            )}
             {/* Existing projects */}
             <section>
               <h3 className="text-sm font-semibold text-gray-700">Projects</h3>
@@ -113,7 +127,12 @@ export function WorkspaceModal({ onClose }: { onClose: () => void }) {
                         {name === projectName && (
                           <span className="ml-1 text-[11px] text-blue-600">(open)</span>
                         )}
-                        {!workspace && (
+                        {locations.has(name) && (
+                          <span className="ml-1 text-xs text-gray-500">
+                            ({locations.get(name)})
+                          </span>
+                        )}
+                        {!workspace && !locations.has(name) && (
                           <span className="ml-1 text-[11px] text-gray-400">
                             (this browser)
                           </span>
@@ -122,7 +141,10 @@ export function WorkspaceModal({ onClose }: { onClose: () => void }) {
                       {pendingDelete === name ? (
                         <span className="flex shrink-0 items-center gap-1">
                           <span className="text-xs text-red-700">
-                            Delete &quot;{name}&quot; permanently?
+                            Delete &quot;{name}&quot; permanently?{' '}
+                            {locations.has(name) && (
+                              <strong>From {locations.get(name)}</strong>
+                            )}
                           </span>
                           <button
                             className="rounded bg-red-600 px-2 py-0.5 text-xs font-semibold text-white hover:bg-red-700"

@@ -2,6 +2,7 @@ import type { GenealogyModel } from '../types/model.js';
 import type { Person } from '../types/persons.js';
 import type { Family } from '../types/families.js';
 import type { SourceCitation } from '../types/sources.js';
+import { invalidFamilyChange } from './link-validation.js';
 
 // Non-destructive person merge for the edit layer (TRD §1.3 extension).
 //
@@ -25,7 +26,7 @@ function uniqueStrings(values: string[]): string[] {
 }
 
 function sourceKey(s: SourceCitation): string {
-  return `${s.sourceId ?? ''}|${s.page ?? ''}|${s.raw}`;
+  return JSON.stringify(s);
 }
 
 function dedupeSources(sources: SourceCitation[]): SourceCitation[] {
@@ -43,6 +44,7 @@ function dedupeSources(sources: SourceCitation[]): SourceCitation[] {
 
 function shallowCloneModel(model: GenealogyModel): GenealogyModel {
   return {
+    ...model,
     persons: new Map(model.persons),
     families: new Map(model.families),
     events: new Map(model.events),
@@ -55,12 +57,19 @@ function shallowCloneModel(model: GenealogyModel): GenealogyModel {
 /** Build the surviving person record by folding `merge` into `keep`. */
 function combinePersons(keep: Person, merge: Person): Person {
   const names = [...keep.names];
-  const seenNames = new Set(names.map((n) => n.full || n.raw));
+  const seenNames = new Map(names.map((n, i) => [n.full || n.raw, i]));
   for (const n of merge.names) {
     const key = n.full || n.raw;
-    if (!seenNames.has(key)) {
-      seenNames.add(key);
+    const index = seenNames.get(key);
+    if (index === undefined) {
+      seenNames.set(key, names.length);
       names.push({ ...n, isPrimary: false }); // keep's primary stays primary
+    } else if (n.sources?.length) {
+      const prior = names[index]!;
+      names[index] = {
+        ...prior,
+        sources: dedupeSources([...(prior.sources ?? []), ...n.sources]),
+      };
     }
   }
 
@@ -71,16 +80,28 @@ function combinePersons(keep: Person, merge: Person): Person {
     ...(merge.mergedFromIds ?? []),
   ]);
 
+  // Conflicting citations still belong to the person, but they cannot be
+  // presented as supporting the opposite value after a merge.
+  const sex = keep.sex !== 'unknown' ? keep.sex : merge.sex;
+  const related = [keep, merge];
   const combined: Person = {
     ...keep,
     names,
-    sex: keep.sex !== 'unknown' ? keep.sex : merge.sex,
+    sex,
     eventIds: uniqueStrings([...keep.eventIds, ...merge.eventIds]),
     familyIdsAsSpouse: uniqueStrings([
       ...keep.familyIdsAsSpouse,
       ...merge.familyIdsAsSpouse,
     ]),
-    sources: dedupeSources([...keep.sources, ...merge.sources]),
+    sources: dedupeSources([
+      ...keep.sources,
+      ...merge.sources,
+      ...related.flatMap((p) => (p.sex !== sex ? (p.sexSources ?? []) : [])),
+    ]),
+    sexSources: dedupeSources(
+      related.flatMap((p) => (p.sex === sex ? (p.sexSources ?? []) : [])),
+    ),
+    media: [...(keep.media ?? []), ...(merge.media ?? [])],
     mergedFromIds,
   };
   // FAMC: keep target's; fall back to source's only if target has none.
@@ -164,7 +185,7 @@ export function mergePersons(
     }
   }
 
-  return next;
+  return invalidFamilyChange(model, next) ? model : next;
 }
 
 /**

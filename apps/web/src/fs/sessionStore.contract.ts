@@ -84,6 +84,30 @@ export function runSessionStoreContract(name: string, make: () => SessionStore):
       expect(await store.renameProject('ghost', 'new')).toBeNull();
     });
 
+    it('compares the saved revision in the same transaction as the write', async () => {
+      const base = makeRecord({ name: 'tree', sourceHash: 'h1' });
+      await store.putSource('h1', new Uint8Array([1]));
+      await store.putProject(base, null);
+      const winner = { ...base, focalPersonId: 'I2' };
+      const stale = { ...base, focalPersonId: 'I3' };
+      expect(await store.putProject(winner, base)).toBe(true);
+      await expect(store.putProject(stale, base)).rejects.toThrow(/changed/i);
+      await expect(store.putProject(stale, null)).rejects.toThrow(/changed/i);
+      expect(await store.getProject('tree')).toEqual(winner);
+    });
+
+    it('preserves a replacement record and refuses an occupied rename destination', async () => {
+      const old = makeRecord({ name: 'tree', sourceHash: 'h1' });
+      const replacement = { ...old, sourceHash: 'h2' };
+      await store.putProject(replacement);
+      await store.putProject({ ...old, name: 'Taken' });
+      await expect(store.deleteProject('tree', old)).rejects.toThrow();
+      await expect(store.renameProject('tree', 'new', old)).rejects.toThrow();
+      expect(await store.renameProject('tree', 'taken', replacement)).toBeNull();
+      expect(await store.getProject('tree')).toEqual(replacement);
+      expect((await store.getProject('Taken'))?.sourceHash).toBe('h1');
+    });
+
     it('clears the last-project pointer when that project is deleted', async () => {
       await store.putProject(makeRecord({ name: 'doomed', sourceHash: 'h1' }));
       await store.setLastProject('doomed');

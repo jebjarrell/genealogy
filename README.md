@@ -51,21 +51,24 @@ File System Access lives only in the UI (`apps/web/src/fs`).
   the pristine parsed model** (`applyOps`) — originals are never mutated, manual entries are
   flagged `userSupplied`, and the Review tab gives **undo/redo**. Replaying the op-log from
   the base model always reproduces the exact current state (an asserted test).
-- **Persistent projects (File System Access API).** Bind a real workspace folder; each
-  project is a folder holding its GEDCOM source, op-log, SAR checklists, focal choice, and
-  settings. Create / open / rename / delete; autosave is crash-safe (temp-then-promote).
+- **Persistent projects.** The browser saves each project in IndexedDB. An optional
+  workspace folder holds its GEDCOM source, edit log, SAR checklists, focal choice and
+  settings. The app verifies the source bytes and checks for independent edits before
+  writing. If the browser and folder diverge, mirroring stops. Keep both copies and
+  rename the browser project to a fresh name to work with them separately. Delete
+  shows the affected locations and refuses mismatched projects or unrelated files.
 - **Global document vault.** Add PDF/JPG/PNG; documents are **content-hash deduplicated**
   and shared across projects, so one certificate can back checklist items in many projects.
 - **Locality research report.** For a traced line (focal → chosen ancestor) it consumes the
   **enumerated ancestral paths** (so pedigree collapse is never double-counted) and pivots
   every fact **place → year → person** with a `sourced`/`unsourced`/`none` citation status.
   The gaps are the research to-do list. Exportable as Markdown.
-- **SAR proof checklist.** Pick a patriot ancestor; the child→parent links (from an
-  enumerated path) plus the patriot's service item are tracked with three-state proof. A
-  record copy (prior SAR/DAR application) can span multiple generations and must be
-  **approved on/after 1 Jan 1985** to count; the tie-in stored is the **national number +
-  patriot name**. Unproven links hand off to the locality report. SAR date/place formatting
-  (`04 Jul 1776`, `City/County/ST`) is applied in context. Lineage stops at the patriot.
+- **SAR proof checklist.** Pick a patriot ancestor. A multi-generation record copy
+  follows one continuous line. Choose the route when more than one is possible.
+  The app counts approvals from 1985 through the current year and checks linked
+  vault files against their saved hashes. Progress shows which links and service
+  items have evidence. Review the documents yourself to confirm their relevance.
+  Unreachable or incomplete lines have no completion percentage.
 - **Pedigree rotation.** Toggle portrait↔landscape (dagre `TB`↔`LR`); the choice is saved in
   project settings and all interactions/highlighting hold in both.
 
@@ -83,7 +86,7 @@ File System Access lives only in the UI (`apps/web/src/fs`).
 ```
 
 > Folder-backed projects need a Chromium-based browser (File System Access API). Without it,
-> the app still works and persists per-file to `localStorage`.
+> projects can still be saved in this browser using IndexedDB.
 
 ---
 
@@ -156,8 +159,10 @@ person, and renders the ego network. Sample fixtures live in
   record survives, and confirm from the before→after preview. Links move over and duplicates
   are removed. Your original file is never modified — merges are an op-log replayed on top.
 - **Review** (the edit view): switch to **Review** to see every merge, **undo** any of them, and
-  **export** the current (merged) data as GEDCOM (derived) or JSON (lossless). Merges persist
-  per file across reloads.
+  **export** the current tree as GEDCOM or JSON. GEDCOM export preserves supporting
+  records and rejects unresolved citation pointers. Both exports are derived views.
+  For backup, keep the original GEDCOM and the whole workspace, including the vault.
+  Preserve any independent browser edits before clearing browser data.
 - **Collapsible panels**: collapse the side panels to give the graph/map room.
 - **Data notes**: parse warnings and any path-enumeration truncation are surfaced in a
   dismissible panel — a malformed file still produces a usable graph.

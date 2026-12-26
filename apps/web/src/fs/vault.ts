@@ -37,13 +37,28 @@ export function serializeVaultIndex(index: VaultIndex): string {
 export function parseVaultIndex(text: string): VaultIndex {
   try {
     const raw = JSON.parse(text) as Partial<VaultIndex>;
-    if (raw && raw.format === 'genealogy-graph/vault' && Array.isArray(raw.documents)) {
+    if (
+      raw &&
+      raw.format === 'genealogy-graph/vault' &&
+      raw.version === 1 &&
+      Array.isArray(raw.documents) &&
+      raw.documents.every(
+        (d) =>
+          d &&
+          typeof d.hash === 'string' &&
+          d.docId === d.hash &&
+          typeof d.filename === 'string' &&
+          Array.isArray(d.citationLinks),
+      )
+    ) {
       return { format: 'genealogy-graph/vault', version: 1, documents: raw.documents };
     }
   } catch {
-    /* fall through to empty */
+    // Never treat a damaged index as a new vault.
   }
-  return emptyVaultIndex();
+  throw new Error(
+    'Cannot read the vault index. Preserve it and restore a valid copy before adding documents.',
+  );
 }
 
 /** Accepted upload types → canonical mime + file extension. */

@@ -77,20 +77,21 @@ describe('AttachPersonModal', () => {
     expect(container).toBeEmptyDOMElement();
   });
 
-  it('links an existing person into the only candidate family', async () => {
+  it('keeps an additional parent separate from an existing two-parent marriage', async () => {
     const user = userEvent.setup();
-    // Mary is a child of F1; adding a parent should join F1, not create one.
+    // Mary already has two parents in F1.
     useEditorStore.getState().openAttach('parent', 'I4');
     render(<AttachPersonModal />);
 
     await searchAndPick(user, 'Orphan');
-    // Only one candidate family, so no chooser appears.
+    // Only a separate family is possible.
     expect(screen.queryByText(/Which family/i)).toBeNull();
     await user.click(screen.getByRole('button', { name: /^Link$/ }));
 
     const model = useStore.getState().model!;
-    expect(model.families.get('F1')!.spouseIds.sort()).toEqual(['I1', 'I2', 'I6']);
-    expect(model.families.has('FU1')).toBe(false);
+    expect(model.families.get('F1')!.spouseIds.sort()).toEqual(['I1', 'I2']);
+    expect(model.families.get('FU1')!.spouseIds).toEqual(['I6']);
+    expect(model.families.get('FU1')!.childIds).toEqual(['I4']);
   });
 
   it('asks which marriage when the anchor has more than one', async () => {

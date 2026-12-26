@@ -1,6 +1,8 @@
 import { create } from 'zustand';
 import {
   applyOps,
+  applyOp,
+  mergePersons,
   buildGraph,
   checkParentChildLink,
   checkSpouseLink,
@@ -40,6 +42,7 @@ import {
 } from '../fs/sessionStore.js';
 import {
   DEFAULT_SETTINGS,
+  projectRevision,
   type PedigreeOrientation,
   type ProjectSettings,
   type SarChecklistState,
@@ -202,6 +205,8 @@ export interface AppState extends InternalState {
   workspace: Workspace | null;
   workspaceName: string | null;
   projects: string[];
+  projectLocations: Map<string, string>;
+  projectHashes: Map<string, string>;
   projectName: string | null;
   /** Content hash of the open project's GEDCOM. */
   sourceHash: string | null;
@@ -309,7 +314,7 @@ export interface AppState extends InternalState {
   disconnectWorkspace: () => Promise<void>;
   refreshProjects: () => Promise<void>;
   refreshVault: () => Promise<void>;
-  openProjectByName: (name: string) => Promise<void>;
+  openProjectByName: (name: string, expectedHash?: string) => Promise<void>;
   /** Rename the open project. The name is sanitized; collisions are refused. */
   renameCurrentProject: (requestedName: string) => Promise<void>;
   deleteProjectByName: (name: string) => Promise<void>;
@@ -478,6 +483,8 @@ export const useStore = create<AppState>((set, get) => {
     workspace: null,
     workspaceName: null,
     projects: [],
+    projectLocations: new Map(),
+    projectHashes: new Map(),
     projectName: null,
     sourceHash: null,
     projectCreatedAt: null,
@@ -650,8 +657,14 @@ export const useStore = create<AppState>((set, get) => {
     // ---- edit layer ----
 
     mergePeople: (keepId, mergeId) => {
-      const { ops } = get();
-      if (keepId === mergeId) return;
+      const { ops, model } = get();
+      if (!model || keepId === mergeId) return;
+      if (mergePersons(model, keepId, mergeId) === model) {
+        set({
+          notice: 'Merge refused. Check for missing people or an ancestry cycle.',
+        });
+        return;
+      }
       applyOpLog(
         [...ops, { kind: 'merge', keepId, mergeId, at: new Date().toISOString() }],
         [],
@@ -779,6 +792,13 @@ export const useStore = create<AppState>((set, get) => {
         at: new Date().toISOString(),
         ...ids,
       };
+      if (applyOp(model, op) === model) {
+        set({
+          notice:
+            'Link refused. Check for an ancestry cycle or a family with more than two parents.',
+        });
+        return;
+      }
       const focus = ids.childId ?? ids.parentId ?? ids.spouseAId;
       applyOpLog([...ops, op], [], {
         ...(focus ? { focusId: focus } : {}),
@@ -827,11 +847,11 @@ export const useStore = create<AppState>((set, get) => {
       const records = session ? await session.listProjects() : [];
       const sessionHit = records.find((r) => r.sourceHash === hash);
       if (sessionHit) {
-        await get().openProjectByName(sessionHit.name);
+        await get().openProjectByName(sessionHit.name, hash);
         // openProjectByName has a real failure path (bad/missing project);
         // only claim success if the open actually landed - otherwise leave
         // its own failure notice in place rather than paving over it.
-        if (get().projectName === sessionHit.name) {
+        if (get().projectName === sessionHit.name && get().sourceHash === hash) {
           set({ notice: `Reopened "${sessionHit.name}".` });
         }
         return;
@@ -840,8 +860,8 @@ export const useStore = create<AppState>((set, get) => {
         const summaries = await workspace.listProjectSummaries();
         const folderHit = summaries.find((p) => p.sourceHash === hash);
         if (folderHit) {
-          await get().openProjectByName(folderHit.name);
-          if (get().projectName === folderHit.name) {
+          await get().openProjectByName(folderHit.name, hash);
+          if (get().projectName === folderHit.name && get().sourceHash === hash) {
             set({ notice: `Reopened "${folderHit.name}".` });
           }
           return;
@@ -857,7 +877,7 @@ export const useStore = create<AppState>((set, get) => {
       // same project name, and the second autosave silently overwrites the
       // first project's op-log and source hash while its GEDCOM stays on disk.
       const currentName = get().projectName;
-      const folderNames = workspace ? await workspace.listProjects() : get().projects;
+      const folderNames = workspace ? await workspace.reservedNames() : get().projects;
       const taken = [
         ...records.map((r) => r.name),
         ...folderNames,
@@ -886,7 +906,7 @@ export const useStore = create<AppState>((set, get) => {
       // conflict latched before this import no longer applies - not even one
       // latched on this same name, which happens when the contested project is
       // deleted and a new file takes the freed name.
-      scheduler?.noteOpened(name, null);
+      scheduler?.noteOpened(name, null, projectRevision(get()));
 
       if (session) void requestPersistentStorage();
       persist(get);
@@ -907,7 +927,7 @@ export const useStore = create<AppState>((set, get) => {
         const record = lastName ? await session.getProject(lastName) : null;
         const source = record ? await session.getSource(record.sourceHash) : null;
 
-        if (record && source) {
+        if (record && source && (await sha256Hex(source)) === record.sourceHash) {
           const baseModel = parseGedcom(source);
           const model = applyOps(baseModel, record.ops);
           const graph = buildGraph(model);
@@ -942,7 +962,7 @@ export const useStore = create<AppState>((set, get) => {
           // scheduler makes the first write after a cold start compare against
           // it, so a second tab that has since written this project is noticed
           // instead of being overwritten.
-          scheduler?.noteOpened(record.name, record.updatedAt);
+          scheduler?.noteOpened(record.name, record.updatedAt, projectRevision(record));
           const focal = record.focalPersonId;
           if (focal && model.persons.has(focal)) get().setFocal(focal);
           else if (model.persons.size > 0) set({ focalPickerOpen: true });
@@ -951,7 +971,7 @@ export const useStore = create<AppState>((set, get) => {
           // starts clean instead of hitting this every time.
           await session.setLastProject(null);
           set({
-            notice: `Project "${record.name}" could not be restored — its source is missing.`,
+            notice: `Project "${record.name}" could not be restored — its source is missing or does not match.`,
           });
         } else if (lastName) {
           // Pointer to a record that is no longer there at all. Nothing worth
@@ -1056,20 +1076,37 @@ export const useStore = create<AppState>((set, get) => {
       const { workspace, session } = get();
       if (!workspace || !session) return;
       try {
-        const onDisk = new Set(await workspace.listProjects());
+        const onDisk = new Set(
+          (await workspace.reservedNames()).map((name) => name.toLowerCase()),
+        );
+        let status: FolderStatus = 'connected';
         for (const record of await session.listProjects()) {
-          if (onDisk.has(record.name)) continue;
+          if (onDisk.has(record.name.toLowerCase())) {
+            if (record.name === get().projectName) {
+              const disk = await workspace.openProject(record.name);
+              if (!disk || disk.hash !== record.sourceHash) status = 'name-conflict';
+              else if (projectRevision(disk.project) !== projectRevision(record))
+                status = 'revision-conflict';
+            }
+            continue;
+          }
           const source = await session.getSource(record.sourceHash);
           if (!source) continue;
-          await workspace.createProject(
-            record.name,
+          if ((await sha256Hex(source)) !== record.sourceHash)
+            throw new Error('Invalid source.');
+          const result = await workspace.mirrorProject(
+            toProjectFile(record),
             source,
-            record.sourceFileName,
-            record.sourceHash,
+            projectRevision(record),
           );
-          await workspace.saveProject(toProjectFile(record));
+          if (result !== 'connected') {
+            set({ folderStatus: result });
+            return;
+          }
+          scheduler?.noteMirrored(record.name, projectRevision(record));
+          onDisk.add(record.name.toLowerCase());
         }
-        set({ folderStatus: 'connected' });
+        set({ folderStatus: status });
         await get().refreshProjects();
       } catch {
         set({ folderStatus: 'error' });
@@ -1094,35 +1131,53 @@ export const useStore = create<AppState>((set, get) => {
 
     refreshProjects: async () => {
       const { workspace, session } = get();
-      const names = new Set<string>();
+      const names = new Map<string, string>();
+      const hashes = new Map<string, string>();
       // Union of both backends: a project can exist only in the browser (no
       // folder ever connected) or only on disk (written by another machine).
       // Guarded separately on purpose - a broken folder must not hide the
       // browser's own projects, which are the authoritative copy.
       try {
-        if (workspace) for (const n of await workspace.listProjects()) names.add(n);
+        if (workspace)
+          for (const p of await workspace.listProjectSummaries()) {
+            names.set(p.name, 'folder');
+            hashes.set(p.name, p.sourceHash);
+          }
       } catch {
         /* ignore - a partial list is better than none */
       }
       try {
-        if (session) for (const r of await session.listProjects()) names.add(r.name);
+        if (session)
+          for (const r of await session.listProjects()) {
+            names.set(r.name, names.has(r.name) ? 'browser and folder' : 'browser');
+            hashes.set(r.name, r.sourceHash);
+          }
       } catch {
         /* ignore - a partial list is better than none */
       }
-      set({ projects: [...names].sort((a, b) => a.localeCompare(b)) });
+      set({
+        projects: [...names.keys()].sort((a, b) => a.localeCompare(b)),
+        projectLocations: names,
+        projectHashes: hashes,
+      });
     },
 
     refreshVault: async () => {
       const { workspace } = get();
       if (!workspace) return;
       try {
-        set({ vaultDocs: await workspace.listDocuments() });
+        const docs = await workspace.listDocuments();
+        if (workspace === get().workspace) set({ vaultDocs: docs });
       } catch {
-        /* ignore */
+        if (workspace === get().workspace)
+          set({
+            vaultDocs: [],
+            notice: 'Vault verification failed. Check the folder and vault index.',
+          });
       }
     },
 
-    openProjectByName: async (name) => {
+    openProjectByName: async (name, expectedHash) => {
       await get().flushSaves(); // don't lose pending edits on the outgoing project
       const { workspace, session } = get();
 
@@ -1141,7 +1196,18 @@ export const useStore = create<AppState>((set, get) => {
       let createdAt: string;
       let focalPersonId: string | null;
 
-      if (record && cached) {
+      const useFolder = !!(
+        record &&
+        expectedHash &&
+        record.sourceHash !== expectedHash
+      );
+      if (record && cached && !useFolder) {
+        if ((await sha256Hex(cached)) !== record.sourceHash) {
+          set({
+            notice: 'The stored GEDCOM does not match its source hash. Open refused.',
+          });
+          return;
+        }
         gedcomBytes = cached;
         ({ ops, checklists, settings, sourceHash, sourceFileName, focalPersonId } =
           record);
@@ -1153,8 +1219,12 @@ export const useStore = create<AppState>((set, get) => {
           set({ notice: `Could not open project "${name}".` });
           return;
         }
-        const opened = await workspace.openProject(name);
-        if (!opened) {
+        const opened = await workspace.openProject(name).catch(() => null);
+        if (
+          !opened ||
+          (expectedHash && opened.hash !== expectedHash) ||
+          (record && !useFolder)
+        ) {
           set({ notice: `Could not open project "${name}".` });
           return;
         }
@@ -1167,10 +1237,14 @@ export const useStore = create<AppState>((set, get) => {
         // ProjectFile has no createdAt; its updatedAt is the best available
         // lower bound and only ever seeds a record that has none yet.
         createdAt = opened.project.updatedAt;
-        // A folder project written before sourceHash existed carries ''.
-        // snapshotOf refuses to autosave on a falsy hash, so without computing
-        // one here the project would never save and would report no error.
-        sourceHash = opened.project.sourceHash || (await sha256Hex(gedcomBytes));
+        sourceHash = opened.hash;
+        if (useFolder) {
+          // Keep both trees. Never cache a folder import over a different browser record.
+          name = uniqueProjectName(name, [
+            ...(await workspace.reservedNames()),
+            ...(await session!.listProjects()).map((r) => r.name),
+          ]);
+        }
       }
 
       const baseModel = parseGedcom(gedcomBytes);
@@ -1208,7 +1282,11 @@ export const useStore = create<AppState>((set, get) => {
       // conflict, so both switching projects and re-opening the contested one
       // resume saving instead of going quietly dead: we are now working from
       // the record we just re-read, and the claim above is staked on it.
-      scheduler?.noteOpened(name, record?.updatedAt ?? null);
+      scheduler?.noteOpened(
+        name,
+        useFolder ? null : (record?.updatedAt ?? null),
+        projectRevision({ ops, checklists, settings, focalPersonId }),
+      );
 
       if (focalPersonId && model.persons.has(focalPersonId))
         get().setFocal(focalPersonId);
@@ -1218,6 +1296,13 @@ export const useStore = create<AppState>((set, get) => {
       // start restores it without the folder being present. Reached on both
       // paths: harmless re-save for one that was already there.
       persist(get);
+      if (useFolder) {
+        await get().flushSaves();
+        await get().refreshProjects();
+        set({
+          notice: `Opened the folder tree as "${name}" to preserve the different browser copy.`,
+        });
+      }
       await get().refreshVault();
     },
 
@@ -1257,17 +1342,10 @@ export const useStore = create<AppState>((set, get) => {
       await get().flushSaves();
       const { workspace, session, sourceHash } = get();
 
-      // Collision guard. Neither backend has one of its own: Workspace.rename
-      // opens the target directory with create=true (getting the *existing*
-      // one), writes our files into it and then recursively deletes our old
-      // folder, while IdbSessionStore.renameProject puts straight over
-      // whatever record sits under the target key. uniqueProjectName hands out
-      // names like "Smith Tree (2)" precisely so people rename them back to
-      // "Smith Tree", so this is one click away, and it would destroy the
-      // original in the browser and on disk simultaneously.
+      // Check both destinations before attempting either rename.
       let folderNames: string[];
       try {
-        folderNames = workspace ? await workspace.listProjects() : [];
+        folderNames = workspace ? await workspace.reservedNames() : [];
       } catch {
         // A folder we cannot list is a folder we cannot check for collisions.
         // Refuse the whole rename rather than do half of it.
@@ -1296,16 +1374,49 @@ export const useStore = create<AppState>((set, get) => {
       // somewhere they never asked for, leave it unreachable through the app
       // (the session copy wins in openProjectByName), and set it up to be
       // destroyed by a later Delete on what looks like a duplicate.
-      const folderCmp = workspace
-        ? await workspace.compareSource(projectName, sourceHash ?? '')
-        : 'absent';
-      const folderIsOurs = folderCmp === 'match';
-      const wsOk = folderIsOurs
-        ? (await workspace!.renameProject(projectName, name)) !== null
-        : false;
-      const sessionOk = session
-        ? (await session.renameProject(projectName, name)) !== null
-        : false;
+      let folderCmp,
+        wsOk = false,
+        sessionOk = false;
+      const revision = projectRevision(get());
+      try {
+        if (get().saveState.blockedReason === 'conflict')
+          throw new Error('Stale browser record.');
+        const record = await session?.getProject(projectName);
+        if (
+          record &&
+          (record.sourceHash !== sourceHash || projectRevision(record) !== revision)
+        )
+          throw new Error('Browser project changed.');
+        folderCmp = workspace
+          ? await workspace.compareSource(projectName, sourceHash ?? '')
+          : 'absent';
+        if (folderCmp === 'match' && workspace) {
+          const disk = await workspace.openProject(projectName);
+          if (!disk || projectRevision(disk.project) !== revision)
+            folderCmp = 'differs';
+          else
+            wsOk = !!(await workspace.renameProject(
+              projectName,
+              name,
+              sourceHash!,
+              revision,
+            ));
+        }
+        sessionOk = !!(
+          session &&
+          record &&
+          (await session.renameProject(projectName, name, record))
+        );
+        if (record && !sessionOk) throw new Error('Browser rename failed.');
+        if (sessionOk || wsOk)
+          scheduler?.noteOpened(name, record?.updatedAt ?? null, revision);
+      } catch {
+        set({
+          notice: `Could not rename "${projectName}". Verify the project files before retrying.`,
+          folderStatus: 'error',
+        });
+        return;
+      }
       // Both backends refused (or there were none). Bail rather than adopt the
       // new name: persist() would then write a fresh record under it and leave
       // the surviving original beside it as a duplicate.
@@ -1333,18 +1444,70 @@ export const useStore = create<AppState>((set, get) => {
     },
 
     deleteProjectByName: async (name) => {
-      const { workspace, session, projectName } = get();
-      // Clear the open project BEFORE touching either backend: this makes
-      // snapshotOf return null, so a save still sitting behind its debounce
-      // cannot fire during the awaits below and resurrect the record.
-      if (projectName === name) {
-        set({ projectName: null, sourceHash: null, projectCreatedAt: null });
-      }
-      if (workspace) await workspace.deleteProject(name);
-      if (session) {
-        await session.deleteProject(name);
-        // Never leave the next boot pointing at a record that is gone.
-        if (projectName === name) await session.setLastProject(null);
+      const listed = get().projectLocations.get(name);
+      const listedHash = get().projectHashes.get(name);
+      await get().flushSaves();
+      const { workspace, session, projectName, sourceHash, saveState } = get();
+      try {
+        const record = await session?.getProject(name);
+        const browserSource = record
+          ? await session!.getSource(record.sourceHash)
+          : null;
+        const reserved =
+          workspace &&
+          (await workspace.reservedNames()).some(
+            (n) => n.toLowerCase() === name.toLowerCase(),
+          );
+        const disk = reserved ? await workspace!.openProject(name) : null;
+        const hash = record?.sourceHash ?? disk?.hash;
+        const revision = record
+          ? projectRevision(record)
+          : disk && projectRevision(disk.project);
+        const location = record
+          ? reserved
+            ? 'browser and folder'
+            : 'browser'
+          : 'folder';
+        if (
+          !hash ||
+          !revision ||
+          (listed && listed !== location) ||
+          (listedHash && listedHash !== hash) ||
+          (reserved && !disk) ||
+          (disk &&
+            (disk.hash !== hash || projectRevision(disk.project) !== revision)) ||
+          (record && (!browserSource || (await sha256Hex(browserSource)) !== hash)) ||
+          (projectName === name &&
+            (saveState.blockedReason === 'conflict' ||
+              sourceHash !== hash ||
+              projectRevision(get()) !== revision))
+        ) {
+          set({
+            notice:
+              'Delete refused. The copies are different, missing or in conflict. Check both locations.',
+          });
+          await get().refreshProjects();
+          return;
+        }
+        if (disk) await workspace!.deleteProject(name, hash, revision);
+        if (record && session) {
+          await session.deleteProject(name, record);
+          if (await session.getProject(name)) throw new Error('Browser delete failed.');
+        }
+        if (projectName === name) {
+          set({
+            projectName: null,
+            sourceHash: null,
+            projectCreatedAt: null,
+            saveState: { status: 'idle', lastSavedAt: null },
+          });
+        }
+        set({ notice: `Deleted "${name}" from ${location}.` });
+      } catch {
+        set({
+          notice:
+            'Could not delete the project. Check for other files, changed copies or a folder error.',
+        });
       }
       await get().refreshProjects();
     },
@@ -1356,7 +1519,15 @@ export const useStore = create<AppState>((set, get) => {
         return null;
       }
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const result = await workspace.addDocument(bytes, file.name, file.type);
+      let result;
+      try {
+        result = await workspace.addDocument(bytes, file.name, file.type);
+      } catch {
+        set({
+          notice: 'Could not save the document. Check the vault index and folder.',
+        });
+        return null;
+      }
       if (!result) {
         set({ notice: 'Unsupported file type — vault accepts PDF, JPG, and PNG.' });
         return null;
@@ -1419,7 +1590,14 @@ export const useStore = create<AppState>((set, get) => {
         const ref = `sar:${id}:${linkKey}`;
         const doc = get().vaultDocs.find((d) => d.docId === docId);
         const links = [...(doc?.citationLinks ?? []), ref];
-        void workspace.setDocumentLinks(docId, links).then(() => get().refreshVault());
+        void workspace
+          .setDocumentLinks(docId, links)
+          .then(() => get().refreshVault())
+          .catch(() =>
+            set({
+              notice: 'The vault link could not be saved. Check the vault index.',
+            }),
+          );
       }
     },
   };
